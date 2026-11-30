@@ -189,6 +189,7 @@ async def page_queue_detail(
     if q is None:
         raise HTTPException(status_code=404, detail=f"Очередь #{queue_id} не найдена")
     posts = await posts_repo.list_queue_posts(queue_id, limit=100)
+    await _attach_duplicate_refs(posts)  # ссылки «похож на #N» для дубликатов
     pending = await queues_repo.count_pending(queue_id)
     channels = await channels_repo.list_channels(active_only=False)
     ctx = {
@@ -233,6 +234,39 @@ def _preview_entry(post: dict[str, Any]) -> dict[str, Any] | None:
     if src.startswith("http") and _MEDIA_URL_RE.search(src):
         return {"url": f"/web/posts/{pid}/preview", "video": bool(_VIDEO_URL_RE.search(src))}
     return None
+
+
+def _duplicate_ref_url(ref: dict[str, Any]) -> str:
+    """Ссылка на «оригинал» визуального дубликата (фидбек: «дубликат чего?»).
+
+    Ведёт на строку поста-оригинала с якорем #post-{id} на подходящей странице:
+    отправлен → «Архив», в очереди → страница очереди, иначе → «Входящие».
+    """
+    if ref.get("status") == "sent":
+        return f"/sent#post-{ref['id']}"
+    if ref.get("queue_id"):
+        return f"/queues/{ref['queue_id']}#post-{ref['id']}"
+    return f"/inbox#post-{ref['id']}"
+
+
+async def _attach_duplicate_refs(posts: list[dict[str, Any]]) -> None:
+    """Добавляет к постам duplicate_of/duplicate_of_url (пакетно, один SQL).
+
+    duplicate_of — пост-оригинал (или None, если он уже удалён из базы);
+    duplicate_of_url — якорная ссылка на него. Мутирует список на месте.
+    """
+    ref_ids = sorted({p["duplicate_of_id"] for p in posts if p.get("duplicate_of_id")})
+    if not ref_ids:
+        return
+    originals = await posts_repo.get_posts_by_ids(ref_ids)
+    for p in posts:
+        ref_id = p.get("duplicate_of_id")
+        if not ref_id:
+            continue
+        ref = originals.get(ref_id)
+        p["duplicate_of"] = ref
+        if ref:
+            p["duplicate_of_url"] = _duplicate_ref_url(ref)
 
 
 @router.get("/web/posts/{post_id}/preview")
@@ -283,6 +317,8 @@ async def page_inbox(request: Request, _user: str = Depends(verify_web_user)) ->
     """
     groups = await posts_repo.list_inbox_grouped(limit=200)
     queues = await queues_repo.list_queues(active_only=False)
+    # Фидбек «дубликат чего?»: ссылка на пост-оригинал для возможных дубликатов.
+    await _attach_duplicate_refs([g["first"] for g in groups])
     for g in groups:
         previews: list[dict[str, Any]] = []
         for p in g["posts"]:
@@ -360,6 +396,8 @@ async def page_posts(
     queues_by_id = {q["id"]: q for q in queues}
 
     posts = await posts_repo.list_all(status=status, limit=PAGE_SIZE, offset=(page - 1) * PAGE_SIZE)
+    # Фидбек «дубликат чего?» + причина ошибки — те же ссылки, что во Входящих.
+    await _attach_duplicate_refs(posts)
     for p in posts:
         p["queue_obj"] = queues_by_id.get(p["queue_id"]) if p["queue_id"] else None
         p["preview"] = _preview_entry(p)

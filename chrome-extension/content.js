@@ -18,7 +18,7 @@
 (() => {
   "use strict";
 
-  const TGQ_VERSION = "1.3.2";
+  const TGQ_VERSION = "1.4.0";
 
   const PICKER_ID = "tgq-picker";
   const QUEUE_POPUP_ID = "tgq-queue-popup";
@@ -48,7 +48,7 @@
     console.log(
       "[tgq] content script v" +
         TGQ_VERSION +
-        " (twitter/x 2026: новые селекторы твитов; автовосстановление кнопок после перезагрузки расширения; пикабу 18+: cache-bust + GIF-анализ + лайтбокс + кандидаты)"
+        " (twitter/x 2026: новые селекторы твитов; несколько альбомов из одного поста: каждое непосланное медиа можно отправить отдельной партией; пикабу 18+: cache-bust + GIF-анализ + лайтбокс + кандидаты)"
     );
   } catch (e) {
     /* ignore */
@@ -480,6 +480,35 @@
     }
   }
 
+  // --- Состояние кнопки поста по факту отправки КАЖДОГО медиа (v1.4.0) ---
+  // Раньше после успешной отправки ЧАСТИ медиа (пикер, выбрано 6 из 10) кнопка
+  // помечалась «✓ Все в очереди» и блокировалась — оставшиеся 4 нельзя было
+  // отправить без перезагрузки страницы. Теперь состояние считается по storage:
+  //   все отправлены → «✓ Все в очереди» + блокировка;
+  //   часть → «→ В очередь (k/N ✓)» и кнопка ЖИВАЯ — можно отправить остаток.
+  async function refreshArticleButtonState(btn, mediaList, permalink) {
+    if (!btn || !mediaList || !mediaList.length) return;
+    try {
+      const flags = await Promise.all(
+        mediaList.map((m) => wasSent(m.url, permalink))
+      );
+      const sentCount = flags.filter(Boolean).length;
+      if (sentCount >= mediaList.length) {
+        btn.textContent = "✓ Все в очереди";
+        btn.disabled = true;
+        btn.classList.add("tgq-done");
+        btn.classList.remove("tgq-error");
+      } else if (sentCount > 0) {
+        btn.textContent = `→ В очередь (${sentCount}/${mediaList.length} ✓)`;
+        btn.disabled = false;
+        btn.classList.remove("tgq-error");
+      }
+      // sentCount === 0 → не трогаем кнопку (текущий текст/ошибка актуальны)
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
   // --- Очереди бота (для попапа long-press и тулбара list-страниц) ---
   let queuesCache = { at: 0, queues: [] };
   const QUEUES_TTL = 60000; // 60 сек
@@ -824,7 +853,13 @@
       sourceBtn.disabled = true;
       sourceBtn.textContent = "… Отправка";
     }
-    const useMgid = mediaList.length > 1 ? makeMediaGroupId(permalink) : null;
+    // v1.4.0: КАЖДАЯ отправка альбомом — ОТДЕЛЬНЫЙ альбом (суффикс партии).
+    // Раньше media_group_id был детерминирован из permalink: повторная отправка
+    // оставшихся медиа того же поста попадала в ТУ ЖЕ группу — один пост нельзя
+    // было разбить на несколько альбомов (6 фоток + 4 фотки сливались обратно
+    // в один альбом при назначении группы в очередь).
+    const useMgid =
+      mediaList.length > 1 ? makeMediaGroupId(permalink) + ":" + Date.now().toString(36) : null;
     let sent = 0;
     let failed = 0;
     let lastError = null;
@@ -875,18 +910,15 @@
       }
     }
     if (sourceBtn) {
-      if (sent > 0 && failed === 0) {
-        sourceBtn.textContent = `✓ В очереди${mediaList.length > 1 ? ` (${sent})` : ""}`;
-        sourceBtn.classList.add("tgq-done");
-        sourceBtn.disabled = true;
-      } else if (sent > 0) {
-        sourceBtn.textContent = `✓ ${sent}/${mediaList.length}`;
-        sourceBtn.classList.add("tgq-done");
-        sourceBtn.disabled = false;
-      } else {
+      if (sent === 0) {
         sourceBtn.textContent = "✗ Ошибка";
         sourceBtn.classList.add("tgq-error");
         sourceBtn.disabled = false;
+      } else {
+        // v1.4.0: точное состояние по каждому медиа (все/часть в очереди).
+        // Частичная отправка больше НЕ блокирует кнопку — остаток можно
+        // отправить отдельной партией (длинное удержание или пикер).
+        await refreshArticleButtonState(sourceBtn, mediaList, permalink);
       }
     }
     if (sent > 0) {
@@ -948,25 +980,9 @@
       sendToQueueWithId(media, permalink, queueId, btn, articleEl);
     });
 
-    // Асинхронная проверка дедупликации — обновить метку кнопки.
-    // Для каждого медиа используем permalink как fallback ключа (для blob-видео).
-    (async () => {
-      try {
-        const sent = await Promise.all(
-          mediaList.map((m) => wasSent(m.url, permalink))
-        );
-        const sentCount = sent.filter(Boolean).length;
-        if (sentCount === mediaList.length && mediaList.length > 0) {
-          btn.textContent = "✓ Все в очереди";
-          btn.disabled = true;
-          btn.classList.add("tgq-done");
-        } else if (sentCount > 0) {
-          btn.textContent = `→ В очередь (${sentCount}/${mediaList.length} ✓)`;
-        }
-      } catch (e) {
-        /* ignore */
-      }
-    })();
+    // Асинхронная проверка дедупликации — обновить метку кнопки (v1.4.0:
+    // единый хелпер — частично отправленный пост ОСТАЁТСЯ кликабельным).
+    refreshArticleButtonState(btn, mediaList, permalink);
 
     return btn;
   }
@@ -1101,11 +1117,14 @@
     if (existing) existing.remove();
     if (!document.body) return;
 
-    // media_group_id генерируется из permalink (уникален для поста) + суффикс tgq.
-    // Бэкенд сохранит это значение в posts.media_group_id для всех выбранных медиа.
+    // v1.4.0: каждая отправка «Как альбом» — ОТДЕЛЬНЫЙ альбом со своим
+    // media_group_id (суффикс партии). Раньше ID был детерминирован из permalink,
+    // поэтому повторная отправка оставшихся медиа того же поста сливалась
+    // с первой партией: нельзя было разбить пост на несколько альбомов,
+    // а debounce-архивация считала обе партии одной группой.
     let mediaGroupId = null;
     if (permalink && mediaList.length > 1) {
-      mediaGroupId = makeMediaGroupId(permalink);
+      mediaGroupId = makeMediaGroupId(permalink) + ":" + Date.now().toString(36);
     }
 
     const overlay = document.createElement("div");
@@ -1122,6 +1141,12 @@
     sub.textContent =
       "Отметьте элементы и нажмите «Отправить выбранные». Каждое медиа будет отправлено отдельным сообщением в очередь.";
     overlay.appendChild(sub);
+
+    // Динамическая подсказка (v1.4.0): сколько осталось неотправленных и что
+    // произойдёт при отправке («Как альбом» = отдельный альбом из выбранных).
+    const hint = document.createElement("div");
+    hint.className = "tgq-picker-sub tgq-picker-hint";
+    overlay.appendChild(hint);
 
     // Тулбар: select all / deselect all.
     const toolbar = document.createElement("div");
@@ -1228,6 +1253,30 @@
     }
     overlay.appendChild(grid);
 
+    // v1.4.0: уже отправленные медиа снимаем с выбора, блокируем чекбокс и
+    // помечаем «✓ в очереди» — пользователь сразу видит, что осталось, и не
+    // задваивает посты. Отправленную часть можно не выбирать: «Выделить все»
+    // помечает только НЕ отправленные (через disabled это исключено).
+    (async () => {
+      for (const it of items) {
+        try {
+          if (await wasSent(it.media.url, permalink)) {
+            it.cb.checked = false;
+            it.cb.disabled = true;
+            it.card.classList.remove("selected");
+            it.card.classList.add("tgq-pick-sent");
+            const done = document.createElement("span");
+            done.className = "tgq-pick-sent-badge";
+            done.textContent = "✓ в очереди";
+            it.card.appendChild(done);
+          }
+        } catch (e) {
+          /* ignore */
+        }
+      }
+      updateSendBtn();
+    })();
+
     // Контейнер с двумя кнопками отправки:
     //   «Отправить по отдельности» — каждое медиа как отдельный пост (без media_group_id).
     //   «Отправить как альбом» — все медиа с одним media_group_id; scheduler
@@ -1255,11 +1304,25 @@
       const disabled = n === 0;
       sendSeparateBtn.disabled = disabled;
       sendAlbumBtn.disabled = disabled;
+      // Подсказка (v1.4.0): сколько уже в очереди, сколько осталось.
+      const alreadySent = items.filter((i) => i.cb.disabled).length;
+      const remaining = mediaList.length - alreadySent;
+      if (mediaList.length > 1 && alreadySent > 0) {
+        hint.textContent =
+          remaining === 0
+            ? "Все медиа этого поста уже отправлены — пикер можно закрыть."
+            : `Уже в очереди: ${alreadySent}. Осталось неотправленных: ${remaining}. «Как альбом» создаст ОТДЕЛЬНЫЙ альбом из выбранных — один пост можно отправить частями.`;
+      } else {
+        hint.textContent = n === 0
+          ? "Отметьте хотя бы одно медиа."
+          : "«Как альбом» создаст отдельный альбом из выбранных медиа.";
+      }
     }
     updateSendBtn();
 
     selectAll.addEventListener("click", () => {
       items.forEach((i) => {
+        if (i.cb.disabled) return; // v1.4.0: уже отправленные не перевыбираем
         i.cb.checked = true;
         i.card.classList.add("selected");
       });
@@ -1342,27 +1405,37 @@
       overlay.remove();
       if (sent > 0) {
         const albumLabel = useAlbum && selected.length > 1 ? " как альбом" : "";
+        // v1.4.0: точное состояние кнопки поста по ВСЕМ медиа (а не только
+        // выбранным): частичная отправка оставляет кнопку живой для остатка.
+        if (sourceBtn) {
+          await refreshArticleButtonState(sourceBtn, mediaList, permalink);
+        }
+        let remainInfo = "";
+        try {
+          const flagsAll = await Promise.all(
+            mediaList.map((m) => wasSent(m.url, permalink))
+          );
+          const remaining = flagsAll.filter((v) => !v).length;
+          if (remaining > 0) {
+            remainInfo = ` Осталось неотправленных: ${remaining} — нажмите кнопку ещё раз.`;
+          }
+        } catch (e) {
+          /* ignore */
+        }
         if (wasBlobVideo && failed === 0) {
           tgqShowToast(
-            `Отправлено${albumLabel} ${sent} медиа (видео — через yt-dlp)`,
+            `Отправлено${albumLabel} ${sent} медиа (видео — через yt-dlp).${remainInfo}`,
             "ok"
           );
         } else {
-          const msg = `Отправлено${albumLabel} ${sent} медиа` + (failed > 0 ? `, ошибок: ${failed}` : "");
+          const msg = `Отправлено${albumLabel} ${sent} медиа${remainInfo}` + (failed > 0 ? ` Ошибок: ${failed}` : "");
           tgqShowToast(msg, failed > 0 ? "err" : "ok");
-        }
-        if (sourceBtn) {
-          if (failed === 0) {
-            sourceBtn.textContent = "✓ Все в очереди";
-            sourceBtn.classList.add("tgq-done");
-            sourceBtn.disabled = true;
-          } else {
-            sourceBtn.textContent = `✓ ${sent}/${selected.length}`;
-            sourceBtn.classList.add("tgq-done");
-          }
         }
       } else {
         tgqShowToast("Не удалось отправить ни одного медиа", "err");
+        if (sourceBtn) {
+          sourceBtn.disabled = false;
+        }
       }
     }
 

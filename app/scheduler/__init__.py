@@ -924,7 +924,16 @@ async def send_post_from_queue(queue_id: int) -> None:
             _clear_skip(queue_id)
         return  # вне окна — пропускаем тик
 
-    post = await posts_repo.get_next_pending(queue_id)
+    # Перемешивание (queues.shuffle_enabled): случайный выбор среди доступных
+    # pending-постов вместо строгого created_at ASC. Поле существовало в UI,
+    # но нигде не применялось — посты уходили строго по порядку добавления,
+    # и новая партия всегда вставала в конец очереди (фидбек: «добавил 20
+    # постов — они не перемешались с первыми 30»). Теперь каждый тик тянет
+    # случайный пост из всего пула: новая партия смешивается сразу.
+    # Альбомы целы: если выбор падает на пост с media_group_id, ниже собирается
+    # весь альбом (find_album_posts) и уходит одним сообщением.
+    shuffle = bool(queue.get("shuffle_enabled", 0))
+    post = await posts_repo.get_next_pending(queue_id, shuffle=shuffle)
     if post is None:
         _clear_skip(queue_id)  # очередь пуста — норма, без логов
         return  # очередь пуста

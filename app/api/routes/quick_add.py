@@ -337,6 +337,8 @@ async def quick_add_upload(
         dupes = await check_visual_duplicate(phash, exclude_post_id=post_id)
         if dupes:
             final_status = "possible_duplicate"
+            # Фидбек «дубликат чего?»: ближайший оригинал для ссылки в UI.
+            await posts_repo.set_duplicate_of(post_id, dupes[0]["post_id"])
             await posts_repo.update_status(post_id, final_status)
             await posts_repo.assign_queue(post_id, None)  # спорные — в Входящие на модерацию
             log.warning(

@@ -118,6 +118,8 @@ async def _run_migrations(db: aiosqlite.Connection) -> None:
         ("posts", "was_processed", "ALTER TABLE posts ADD COLUMN was_processed INTEGER NOT NULL DEFAULT 0"),
         ("posts", "send_attempts", "ALTER TABLE posts ADD COLUMN send_attempts INTEGER NOT NULL DEFAULT 0"),
         ("posts", "last_error", "ALTER TABLE posts ADD COLUMN last_error TEXT"),
+        # Фидбек (дубликаты без адресата): ссылка на «оригинал» визуального дубликата
+        ("posts", "duplicate_of_id", "ALTER TABLE posts ADD COLUMN duplicate_of_id INTEGER"),
         ("queues", "group_albums", "ALTER TABLE queues ADD COLUMN group_albums INTEGER NOT NULL DEFAULT 0"),
         ("queues", "crop_video", "ALTER TABLE queues ADD COLUMN crop_video INTEGER NOT NULL DEFAULT 0"),
         ("queues", "signature_template", "ALTER TABLE queues ADD COLUMN signature_template TEXT"),

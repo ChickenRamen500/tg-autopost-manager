@@ -100,13 +100,32 @@
                 </thead>
                 <tbody>
                     {% for p in posts %}
-                    <tr>
+                    <tr id="post-{{ p.id }}" style="scroll-margin-top: 1rem;">
                         <td>{{ p.id }}</td>
                         <td>{{ file_type_icon(p.file_type) }} {{ p.file_type }}</td>
                         <td>{{ source_icon(p.source_type) }} {{ p.source_type }}
                             {{ source_link(p) }}
                         </td>
-                        <td>{{ status_badge(p.status) }}</td>
+                        <td>
+                            {{ status_badge(p.status) }}
+                            {% if p.duplicate_of %}
+                            <div class="small mt-1">
+                                <a href="{{ p.duplicate_of_url }}"
+                                   title="Похож на пост #{{ p.duplicate_of.id }} ({{ p.duplicate_of.status }}) — перейти к оригиналу">
+                                    похож на #{{ p.duplicate_of.id }}
+                                </a>
+                            </div>
+                            {% elif p.duplicate_of_id %}
+                            <div class="small mt-1 text-muted" title="Пост-оригинал удалён из базы">
+                                похож на #{{ p.duplicate_of_id }} (удалён)
+                            </div>
+                            {% endif %}
+                            {% if p.status == 'failed' and p.last_error %}
+                            <div class="small text-danger mt-1" title="{{ p.last_error }}">
+                                {{ p.last_error[:140] }}{% if p.last_error|length > 140 %}…{% endif %}
+                            </div>
+                            {% endif %}
+                        </td>
                         <td class="small text-muted">
                             {% if p.tags %}
                             {% for t in p.tags[:5] %}<span class="badge bg-light text-dark me-1">{{ t }}</span>{% endfor %}

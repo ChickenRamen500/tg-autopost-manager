@@ -434,6 +434,9 @@ class Worker:
                         post_id, phash, settings.phash_max_distance, dupe_ids,
                     )
                     final_status = "possible_duplicate"
+                    # Фидбек «дубликат чего?»: сохраняем ближайший оригинал,
+                    # чтобы UI «Входящих» показал ссылку на него.
+                    await posts_repo.set_duplicate_of(post_id, dupes[0]["post_id"])
                 else:
                     log.info("Worker: пост #%s — pHash уникален (%s)", post_id, phash)
         except Exception as e:  # noqa: BLE001 — дедупликация не должна блокировать отправку

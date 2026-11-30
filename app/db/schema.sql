@@ -78,6 +78,10 @@ CREATE TABLE IF NOT EXISTS posts (
     status             TEXT NOT NULL CHECK(status IN ('new', 'downloading', 'pending', 'sent',
                                                        'failed', 'duplicate', 'possible_duplicate')),
     phash              TEXT,                           -- perceptual hash для поиска дубликатов
+    -- Ссылка на «оригинал» визуального дубликата (posts.id). Заполняется при
+    -- pHash-проверке (worker / quick_add_upload): UI показывает «похож на #N»
+    -- со ссылкой на этот пост — иначе непонятно, дубликат ЧЕГО найден.
+    duplicate_of_id    INTEGER,
     -- ID группы альбома (ТЗ §2.1.1): посты с одинаковым media_group_id — один альбом
     media_group_id     TEXT,
     scheduled_time     DATETIME,

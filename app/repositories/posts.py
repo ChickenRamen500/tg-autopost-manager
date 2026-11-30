@@ -323,11 +323,17 @@ async def get_post(post_id: int) -> dict[str, Any] | None:
     return _row_to_post(row) if row else None
 
 
-async def get_next_pending(queue_id: int) -> dict[str, Any] | None:
+async def get_next_pending(queue_id: int, *, shuffle: bool = False) -> dict[str, Any] | None:
     """Следующий пост к отправке из очереди (ТЗ §2.5.1).
 
     Порядок: по scheduled_time asc (NULLs first), затем по created_at asc.
-    При shuffle_enabled очереди перемешивание будет в планировщике (Фаза 5).
+
+    shuffle=True (queues.shuffle_enabled — раньше поле нигде не применялось):
+    случайный выбор среди доступных pending-постов (ORDER BY RANDOM()).
+    Новые посты, добавленные в непустую очередь, сразу перемешиваются со
+    старыми (раньше они всегда вставали в конец и ждали своей очереди).
+    Альбомы не ломаются: scheduler, получив любой пост альбома, собирает
+    ВСЕ pending-посты с тем же media_group_id и отправляет одним сообщением.
 
     Фильтрация будущих scheduled_time (CR-H-R3): посты с scheduled_time в
     будущем НЕ отдаются планировщиком — иначе можно было «проскочить»
@@ -335,12 +341,17 @@ async def get_next_pending(queue_id: int) -> dict[str, Any] | None:
     доступным сейчас (отправлять по позиции очереди).
     """
     db = get_db()
+    order = (
+        "ORDER BY RANDOM()"
+        if shuffle
+        else "ORDER BY scheduled_time IS NOT NULL, scheduled_time ASC, created_at ASC"
+    )
     cur = await db.execute(
-        """
+        f"""
         SELECT * FROM posts
         WHERE queue_id = ? AND status = 'pending'
           AND (scheduled_time IS NULL OR scheduled_time <= datetime('now'))
-        ORDER BY scheduled_time IS NOT NULL, scheduled_time ASC, created_at ASC
+        {order}
         LIMIT 1
         """,
         (queue_id,),
@@ -669,6 +680,42 @@ async def set_phash(post_id: int, phash: str) -> bool:
     changed = cur.rowcount > 0
     await cur.close()
     return changed
+
+
+async def set_duplicate_of(post_id: int, duplicate_of_id: int) -> bool:
+    """Сохраняет ссылку на «оригинал» визуального дубликата (фидбек: «дубликат чего?»).
+
+    Вызывается worker'ом / quick_add_upload, когда pHash-проверка нашла похожий
+    пост: posts.duplicate_of_id = id ближайшего совпадения (минимальное
+    расстояние Хэмминга). UI «Входящих» показывает «похож на #N» со ссылкой.
+    Не перезаписывает уже установленную ссылку (первое совпадение важнее).
+    """
+    if not duplicate_of_id or duplicate_of_id <= 0:
+        return False
+    db = get_db()
+    cur = await db.execute(
+        "UPDATE posts SET duplicate_of_id = ? WHERE id = ? AND duplicate_of_id IS NULL",
+        (duplicate_of_id, post_id),
+    )
+    await db.commit()
+    changed = cur.rowcount > 0
+    await cur.close()
+    return changed
+
+
+async def get_posts_by_ids(post_ids: list[int]) -> dict[int, dict[str, Any]]:
+    """Пакетное получение постов по id (для ссылок «похож на #N» в UI).
+
+    Возвращает {id: post}. Несуществующие id в результате отсутствуют.
+    """
+    if not post_ids:
+        return {}
+    db = get_db()
+    placeholders = ",".join("?" * len(post_ids))
+    cur = await db.execute(f"SELECT * FROM posts WHERE id IN ({placeholders})", post_ids)
+    rows = await cur.fetchall()
+    await cur.close()
+    return {r["id"]: _row_to_post(r) for r in rows}
 
 
 async def find_by_file_unique_id(file_unique_id: str) -> list[dict[str, Any]]:
