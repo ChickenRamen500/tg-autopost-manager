@@ -164,6 +164,27 @@ def _hex_to_ffmpeg_color(color: str) -> str:
     return f"0x{c.upper()}"
 
 
+def _blur_params(w: int, h: int) -> str:
+    """Параметры boxblur для зоны w×h px.
+
+    ffmpeg ограничивает радиус половиной стороны входа: если радиус >=
+    (сторона / 2) — «Invalid luma_param radius value …» и падение всей
+    обработки (реальный лимит: (сторона - 1) // 2). Радиус один и на
+    горизонталь, и на вертикаль → работает меньшая сторона зоны. Для тонкой
+    полоски марки (~20px) фиксированный радиус 14 валиден не везде (лимит 9).
+    chroma-плоскость (yuv420p) вдвое меньше → её лимит ещё строже, считаем
+    и её от размеров зоны. Сила размытия компенсируется двойным проходом
+    (power=2).
+    """
+    min_dim = max(2, min(w, h))
+    luma_max = (min_dim - 1) // 2
+    luma = max(0, min(min_dim // 4, luma_max, 25))
+    chroma_min_side = max(1, min_dim // 2)  # yuv420p: chroma-плоскость вдвое меньше
+    chroma_max = (chroma_min_side - 1) // 2
+    chroma = max(0, min(luma, chroma_max))
+    return f"luma_radius={luma}:luma_power=2:chroma_radius={chroma}:chroma_power=2"
+
+
 def build_filter_chain(
     *,
     width: int,
@@ -234,7 +255,7 @@ def build_filter_chain(
     for i, (x, y, w, h) in enumerate(blur_parts):
         segments.append(
             f"[bz{i}]crop={w}:{h}:{x}:{y},"
-            f"boxblur=luma_radius=14:luma_power=2:chroma_radius=7[blur{i}]"
+            f"boxblur={_blur_params(w, h)}[blur{i}]"
         )
         if i < len(blur_parts) - 1:
             segments.append(f"[{cur}][blur{i}]overlay={x}:{y}[ov{i}]")
