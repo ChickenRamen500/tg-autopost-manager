@@ -577,21 +577,19 @@ _bg_tasks: set[asyncio.Task] = set()
 async def _archive_local_posts(post_ids: list[int], media_group_id: str | None) -> None:
     """Архивирует только что созданные посты из локальных файлов в служебный канал.
 
-    Раньше посты с диска (source_type='local_file') НЕ архивировались вовсе:
-    архивация вызывалась только в worker (парсеры) и quick_add (расширение).
-    Теперь — как в quick_add_upload: одиночные — archive_post сразу,
-    альбом — schedule_album_archive (debounce, один send_media_group).
+    v0.4.72: через ingest_archive — видео «нужна обработка» (чекбокс на диске
+    включен по умолчанию) НЕ архивируется оригиналом: в архив уйдёт обработанная
+    версия после обработки (или оригинал, если пользователь выберет «без обработки»).
+    Одиночные — archive_post сразу, альбом — debounce-таймер.
     """
-    from app.services.archive import archive_post, schedule_album_archive
+    from app.services.archive import ingest_archive, schedule_album_archive
 
     try:
         if media_group_id:
             await schedule_album_archive(media_group_id)
             return
         for pid in post_ids:
-            p = await posts_repo.get_post(pid)
-            if p and p.get("file_path"):
-                await archive_post(p, 0, [p.get("file_type", "document")])
+            await ingest_archive(pid)
     except Exception as e:  # noqa: BLE001 — архивация не критична, не роняем пост
         log.warning("web: архивация локальных постов %s не удалась: %s", post_ids, e)
 
@@ -2197,6 +2195,14 @@ async def web_processing_skip(
         post_id, needs_processing=False, processing_status="skipped"
     )
     log.info("web: видео #%s отправится без обработки (user=%s)", post_id, _user)
+    # v0.4.72: видео раньше не архивировалось на ингесте (ждало обработки) —
+    # при «отправить без обработки» в архив уходит оригинал.
+    try:
+        from app.services.archive import archive_post_after_processing
+
+        await archive_post_after_processing(post_id)
+    except Exception as e:  # noqa: BLE001
+        log.warning("web: архивация после skip #%s не удалась: %s", post_id, e)
     return _redirect_back(request)
 
 
@@ -2231,6 +2237,13 @@ async def web_processing_unmark(
         post_id, needs_processing=False, processing_status="skipped"
     )
     log.info("web: флаг обработки снят с поста #%s (user=%s)", post_id, _user)
+    # v0.4.72: как в skip — пост мог не быть архивирован на ингесте.
+    try:
+        from app.services.archive import archive_post_after_processing
+
+        await archive_post_after_processing(post_id)
+    except Exception as e:  # noqa: BLE001
+        log.warning("web: архивация после unmark #%s не удалась: %s", post_id, e)
     return RedirectResponse(url="/processing", status_code=303)
 
 

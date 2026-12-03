@@ -94,6 +94,19 @@ def _schedule_album_archive(media_group_id: str, target_channel_id: int) -> None
             posts = [dict(r) for r in rows]
             if not posts:
                 return
+            # v0.4.72: если в альбоме есть видео «нужна обработка» (не
+            # processed/skipped) — не архивируем оригинал. Архивация произойдёт
+            # после обработки/скипа (archive_post_after_processing → services
+            # debounce → archive_album, обработанная версия по file_path).
+            from app.services.archive import awaiting_processing
+
+            awaiting = [p for p in posts if awaiting_processing(p)]
+            if awaiting:
+                logger.info(
+                    "Альбом %s: посты %s ждут обработки видео — архивация отложена",
+                    media_group_id, [p["id"] for p in awaiting],
+                )
+                return
             await archive_album(posts, target_channel_id)
             logger.info("Альбом %s архивирован группой (%d постов)", media_group_id, len(posts))
         except Exception as e:  # noqa: BLE001
@@ -452,16 +465,16 @@ async def receive_media(message: Message, user: dict | None = None) -> None:
                 target_ch = ch["tg_chat_id"]
 
     if is_album and media_group_id:
-        # Альбом: отложенная групповая архивация
+        # Альбом: отложенная групповая архивация (guard внутри debounce-проверки:
+        # альбом с видео «нужна обработка» ждёт её завершения — v0.4.72)
         _schedule_album_archive(media_group_id, target_ch)
     else:
-        # Одиночное медиа — архивируем сразу
+        # Одиночное медиа — через ingest_archive (v0.4.72: видео «нужна
+        # обработка» не архивируется оригиналом, только обработанная версия)
         try:
-            from app.services.archive import archive_post
+            from app.services.archive import ingest_archive
 
-            post_dict = await posts_repo.get_post(post_id)
-            if post_dict:
-                await archive_post(post_dict, target_ch, [media["file_type"]])
+            await ingest_archive(post_id)
         except Exception as e:  # noqa: BLE001
             logger.warning("Архивация поста #%s не удалась: %s", post_id, e)
 
@@ -574,6 +587,13 @@ async def cb_vproc_no(call: CallbackQuery) -> None:
         post_id, needs_processing=False, processing_status="skipped"
     )
     logger.info("Видео #%s: пользователь выбрал БЕЗ обработки (→ обычная очередь)", post_id)
+    # v0.4.72: пост не архивировался на ингесте (ждал ответа) — архивируем оригинал сейчас.
+    try:
+        from app.services.archive import archive_post_after_processing
+
+        await archive_post_after_processing(post_id)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Архивация после «без обработки» #%s не удалась: %s", post_id, e)
     if call.message:
         try:
             await call.message.edit_text(

@@ -130,6 +130,107 @@ async def _throttled_archive_send(
             await _capture_archive_file_id(post_id, result)
         return result
 
+# ---------------------------------------------------------------------------
+# v0.4.72: видео «нужна обработка» не архивируется, пока не обработано/скипнуто
+#
+# Раньше видео, помеченное «нужна обработка», архивировалось в служебный канал
+# В МОМЕНТ ИНГЕСТА — в архив уходил оригинал (немазаный), а после обработки
+# в архиве ничего не появлялось. Теперь:
+#   1. На ингесте видео с активной обработкой ПРОПУСКАЕТСЯ (ingest_archive);
+#   2. Альбомы с таким видео ждут (guard в _do_album_archive_check);
+#   3. После обработки/скипа архивация запускается явно
+#      (archive_post_after_processing) — в архив уходит УЖЕ ОБРАБОТАННЫЙ файл.
+# ---------------------------------------------------------------------------
+
+# Статусы, после которых видео считается «обработанным/пропущенным» и
+# может архивироваться.
+_PROCESSING_DONE_STATUSES = ("processed", "skipped")
+
+
+def awaiting_processing(post: dict[str, Any]) -> bool:
+    """True — видео помечено «нужна обработка» и ещё не прошло её.
+
+    processed/skipped → False (архивировать можно, причём обработанное —
+    по file_path, не по tg_file_id оригинала)."""
+    if not post.get("needs_processing"):
+        return False
+    return (post.get("processing_status") or "pending") not in _PROCESSING_DONE_STATUSES
+
+
+async def _target_channel_for_post(post: dict[str, Any]) -> int:
+    """tg_chat_id канала по очереди поста (для тегов #to_...); 0 если неизвестен."""
+    try:
+        from app.repositories import channels as channels_repo
+        from app.repositories import queues as queues_repo
+
+        queue_id = post.get("queue_id")
+        if queue_id:
+            q = await queues_repo.get_queue(queue_id)
+            if q:
+                ch = await channels_repo.get_channel(q["channel_id"])
+                if ch:
+                    return int(ch["tg_chat_id"])
+    except Exception:  # noqa: BLE001 — теги не критичны
+        pass
+    return 0
+
+
+async def ingest_archive(post_id: int) -> None:
+    """Архивация при приёме поста — единая точка входа (v0.4.72).
+
+    Видео «нужна обработка» (не processed/skipped) НЕ архивируется:
+    в архив уйдёт обработанная версия после завершения обработки
+    (или оригинал, если пользователь выберет «без обработки»)."""
+    try:
+        from app.repositories import posts as posts_repo
+
+        post = await posts_repo.get_post(post_id)
+        if not post or not post.get("file_path"):
+            return
+        if awaiting_processing(post):
+            log.info(
+                "Пост #%s: не архивирую на ингесте — видео ждёт обработки "
+                "(архивируется обработанная версия после)",
+                post_id,
+            )
+            return
+        mgid = post.get("media_group_id")
+        if mgid:
+            await schedule_album_archive(mgid)
+        else:
+            await archive_post(post, await _target_channel_for_post(post),
+                               [post.get("file_type", "document")])
+    except Exception as e:  # noqa: BLE001 — архивация не критична
+        log.warning("ingest_archive поста #%s не удался: %s", post_id, e)
+
+
+async def archive_post_after_processing(post_id: int) -> None:
+    """Архивация ПОСЛЕ обработки/скипа видео (v0.4.72).
+
+    Вызывается из: processing._apply_results (успешная обработка),
+    skip/unmark на странице обработки, «Нет» в ЛС, авто-«Нет» через 30 мин.
+    Одиночный пост — archive_post сразу; альбом — debounce-таймер, который
+    соберёт всю группу (guard пропустит, пока хотя бы один пост ждёт обработки).
+    Обработанный пост архивируется по file_path (не по tg_file_id оригинала).
+    """
+    try:
+        from app.repositories import posts as posts_repo
+
+        post = await posts_repo.get_post(post_id)
+        if not post or not post.get("file_path"):
+            return
+        if awaiting_processing(post):
+            return  # на всякий случай: обрабатывается повторно — не архивируем
+        mgid = post.get("media_group_id")
+        if mgid:
+            await schedule_album_archive(mgid)
+        else:
+            await archive_post(post, await _target_channel_for_post(post),
+                               [post.get("file_type", "document")])
+    except Exception as e:  # noqa: BLE001 — архивация не критична
+        log.warning("archive_post_after_processing #%s не удался: %s", post_id, e)
+
+
 # Маппинг типов файлов в теги
 TYPE_TAGS = {
     "photo": "pic",
@@ -258,6 +359,17 @@ async def _do_album_archive_check(media_group_id: str) -> None:
             )
             return
 
+        # v0.4.72: если в альбоме есть видео, ждущее обработки — не архивируем
+        # оригинал. Архивация произойдёт после обработки/скипа
+        # (archive_post_after_processing перезапустит debounce-таймер).
+        awaiting = [p for p in group_posts if awaiting_processing(p)]
+        if awaiting:
+            log.info(
+                "Альбом %s: посты %s ждут обработки видео — архивация отложена",
+                media_group_id, [p["id"] for p in awaiting],
+            )
+            return
+
         # Все посты готовы → архивируем как один альбом. H3: помечаем
         # архивированной ТОЛЬКО при успехе — раньше marker ставился до отправки,
         # и при провале archive_album (возвращает False без исключения) группа
@@ -373,9 +485,12 @@ async def archive_post(post: dict[str, Any], target_channel_id: int, all_types: 
         if len(full_caption) > 1024:
             full_caption = full_caption[:1021] + "..."
 
-        # Определяем медиа-объект: tg_file_id (приоритет) или FSInputFile из file_path
+        # Определяем медиа-объект: tg_file_id (приоритет) или FSInputFile из file_path.
+        # v0.4.72: обработанное видео (was_processed=1) архивируем ПО ФАЙЛУ —
+        # tg_file_id указывает на оригинал до замазывания/кропа (та же политика,
+        # что у scheduler._send_one_post).
         media_obj = tg_file_id
-        if not media_obj and file_path:
+        if not media_obj or (file_path and bool(post.get("was_processed"))):
             media_obj = FSInputFile(file_path, filename=os.path.basename(file_path))
 
         post_id = post.get("id")
@@ -469,9 +584,10 @@ async def archive_album(posts: list[dict[str, Any]], target_channel_id: int) -> 
             ft = p.get("file_type", "document")
             cap = tags if sent_idx == 0 else None
             sent_idx += 1
-            # Определяем медиа-объект: tg_file_id (приоритет) или FSInputFile из file_path
+            # Определяем медиа-объект: tg_file_id (приоритет) или FSInputFile из file_path.
+            # v0.4.72: обработанное (was_processed=1) — по файлу, tg_file_id — оригинал.
             media_obj = fid
-            if not media_obj and file_path:
+            if not media_obj or (file_path and bool(p.get("was_processed"))):
                 media_obj = FSInputFile(file_path, filename=os.path.basename(file_path))
             if ft == "photo":
                 media.append(InputMediaPhoto(media=media_obj, caption=cap))

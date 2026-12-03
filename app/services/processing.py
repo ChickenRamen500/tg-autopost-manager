@@ -1,12 +1,17 @@
-"""Оркестрация обработки видео (v0.4.69): запуск ffmpeg-задач фоном, разрез на
-посты, удаление оригинала, скачивание видео из Telegram для обработки.
+"""Оркестрация обработки видео (v0.4.69, расширено v0.4.72): запуск ffmpeg-задач
+фоном, разрез на посты, удаление оригинала, скачивание видео из Telegram.
 
 Посты с needs_processing=1 и processing_status='pending' обрабатываются на
 странице «Обработка видео» (ручной запуск пользователем). Задача выполняется
 в фоне (asyncio.create_task), статус пишется в posts.processing_status:
   pending → processing → processed | failed.
 
-Разрез (split_minutes > 0): ffmpeg создаёт N частей; часть 1 перезаписывает
+Результат (v0.4.72): части переносятся в ПАПКУ ОРИГИНАЛА с именами
+«<оригинал>_замазано.mp4» / «_обработано» (без зон) + «_чiизN» для 2..N.
+После обработки/скипа пост архивируется в служебный канал ОБРАБОТАННОЙ
+версией (до v0.4.72 в архив уходил необработанный оригинал на ингесте).
+
+Разрез (split_minutes > 0): ffmpeg создаёт N частей; часть 1 становится
 file_path исходного поста, для частей 2..N создаются посты-клоны (та же
 очередь/подпись, « (ч. i/N)»), идущие после исходного по created_at.
 """
@@ -79,7 +84,7 @@ async def _process_job(post_id: int, config: dict[str, Any]) -> None:
         return
 
     try:
-        await _apply_results(post, src, parts, cfg)
+        await _apply_results(post, src, parts, cfg, work_dir=work_dir)
     except Exception as e:  # noqa: BLE001
         log.exception("Обработка #%s: ошибка применения результатов", post_id)
         await posts_repo.mark_processing_failed(post_id, f"{type(e).__name__}: {e}")
@@ -87,21 +92,62 @@ async def _process_job(post_id: int, config: dict[str, Any]) -> None:
 
     log.info("Обработка #%s: готово (%d частей)", post_id, len(parts))
 
+    # v0.4.72: архивация ПОСЛЕ обработки — в служебный канал уходит
+    # ОБРАБОТАННЫЙ файл, а не оригинал (см. services/archive.py).
+    try:
+        from app.services.archive import archive_post_after_processing
+
+        await archive_post_after_processing(post_id)
+    except Exception as e:  # noqa: BLE001 — архивация не критична
+        log.warning("Обработка #%s: архивация после обработки не удалась: %s", post_id, e)
+
 
 async def _apply_results(
-    post: dict[str, Any], src: str, parts: list[Path], cfg: dict[str, Any]
+    post: dict[str, Any], src: str, parts: list[Path], cfg: dict[str, Any], *,
+    work_dir: Path,
 ) -> None:
-    """Применяет выход ffmpeg: перезапись поста частью 1 + клоны для 2..N."""
-    post_id = post["id"]
-    first = parts[0]
+    """Применяет выход ffmpeg: перезапись поста частью 1 + клоны для 2..N.
 
-    # Размер части 1 (финальный файл остаётся в processed_<id>/ — он и уходит в отправку)
+    v0.4.72: выходные части ПЕРЕНОСЯТСЯ из work_dir (processed_<id>/part_NNN.mp4)
+    в папку оригинала с понятным именем: <имя оригинала>_замазано.mp4
+    (или _обработано, если зон замазывания не было) + «_чiизN» для частей 2..N.
+    Раньше обработанный файл оставался в data/media/processed_<id>/part_001.mp4 —
+    непонятно где и под служебным именем.
+    """
+    post_id = post["id"]
+    src_path = Path(src)
+    out_dir = src_path.parent
+
+    # Приписка: замазывание было → _замазано; только кроп/сжатие → _обработано.
+    suffix = "_замазано" if cfg.get("zones") else "_обработано"
+    total = len(parts)
+
+    def _target(i: int) -> Path:
+        base = f"{src_path.stem}{suffix}" if i == 1 else f"{src_path.stem}{suffix}_ч{i}из{total}"
+        candidate = out_dir / f"{base}.mp4"
+        n = 2
+        while candidate.exists():  # коллизия имён — не перезаписываем чужие файлы
+            candidate = out_dir / f"{base}_{n}.mp4"
+            n += 1
+        return candidate
+
+    moved: list[Path] = []
+    for i, part in enumerate(parts, start=1):
+        target = _target(i)
+        shutil.move(str(part), str(target))
+        moved.append(target)
+        log.info("Обработка #%s: результат %d/%d → %s", post_id, i, total, target)
+    # work_dir опустел — убираем служебную папку
+    shutil.rmtree(work_dir, ignore_errors=True)
+
+    first = moved[0]
+
+    # Финальный файл остаётся рядом с оригиналом — он и уходит в отправку
     first_size = first.stat().st_size
     await posts_repo.mark_processed(post_id, file_path=str(first), file_size=first_size)
 
     # Клоны для частей 2..N: та же очередь/подпись/теги, идут после исходного.
-    total = len(parts)
-    for i, part in enumerate(parts[1:], start=2):
+    for i, part in enumerate(moved[1:], start=2):
         caption = (post.get("original_caption") or "")
         title = f"{caption} (ч. {i}/{total})" if caption else f"Часть {i}/{total}"
         clone_id = await posts_repo.create_post(
@@ -158,11 +204,16 @@ def _download_url_variants(file_path: str) -> list[str]:
     от версии сервера:
       - абсолютный: /var/lib/telegram-bot-api/<tokendir>/videos/file_N.mp4
       - относительный: videos/file_N.mp4
-      - редкие сборки: <tokendir>/videos/file_N.mp4 (без /var/lib/...)
+      - редкие сборки: <tokendir>/videos/file_N.mp4 (без /var/lib/...), причём
+        директория токена бывает и <token> (с двоеточием), и <bot_id> (цифры)
     Рабочий URL: {api}/file/bot{token}/{path БЕЗ директории токена}.
-    Сервер отдаёт 404 на неверные варианты — пробуем все по очереди.
+    Сервер отдаёт 404 на неверные варианты — пробуем все по очереди
+    (лишние попытки безвредны: 404 → следующий вариант).
     """
+    import re  # noqa: F401 — зарезервировано для будущих эвристик путей
+
     token = settings.bot_token
+    bot_id = token.split(":", 1)[0] if ":" in token else ""
     rel = file_path.lstrip("/")
     had_abs_prefix = False
     for prefix in ("/var/lib/telegram-bot-api/", "var/lib/telegram-bot-api/"):
@@ -172,9 +223,17 @@ def _download_url_variants(file_path: str) -> list[str]:
             break
     variants: list[str] = [rel]
     first_seg, sep, rest = rel.partition("/")
-    tokendir_like = first_seg in (token, f"bot{token}") or ":" in first_seg
+    tokendir_like = (
+        first_seg in (token, f"bot{token}", bot_id)
+        or ":" in first_seg
+        or (bool(bot_id) and first_seg.startswith(bot_id))
+    )
     if sep and (had_abs_prefix or tokendir_like):
         variants.append(rest)
+    # Обратный случай: file_path без директории токена, а сервер ждёт её в URL
+    # (структура <bot_id>/videos/...) — добавляем вариант с префиксом bot_id.
+    if bot_id and not rel.startswith(bot_id + "/"):
+        variants.append(f"{bot_id}/{rel}")
     urls: list[str] = []
     seen: set[str] = set()
     for v in variants:
@@ -209,12 +268,24 @@ async def _copy_from_volume(file_path: str, dest: Path) -> bool:
     отличается от ожидаемой). candidates включают поиск по basename в любых
     поддиректориях (utils.local_bot_api). Копирование ПОТОКОВОЕ — видео бывают
     сотни МБ, читать в память целиком нельзя.
+
+    v0.4.72: до 3 сканов с паузами + проверка стабильности размера (файл может
+    ещё дописываться на диск; раньше единственный проход читал файл размера 0
+    или недописанный и фолбэк считался проваленным).
     """
     from app.utils.local_bot_api import _resolve_local_file_candidates
 
-    for cand in _resolve_local_file_candidates(file_path):
-        try:
-            if cand.is_file() and cand.stat().st_size > 0:
+    for scan in range(3):
+        for cand in _resolve_local_file_candidates(file_path):
+            try:
+                if not cand.is_file() or cand.stat().st_size <= 0:
+                    continue
+                # Стабильность: размер не растёт две проверки подряд → файл готов
+                size_a = cand.stat().st_size
+                await asyncio.sleep(1.0)
+                if not cand.is_file() or cand.stat().st_size != size_a:
+                    log.info("fetch_telegram_video: candidate %s ещё дописывается", cand)
+                    continue
                 with open(cand, "rb") as fsrc, open(dest, "wb") as fdst:
                     while True:
                         chunk = fsrc.read(1 << 20)
@@ -223,9 +294,43 @@ async def _copy_from_volume(file_path: str, dest: Path) -> bool:
                         fdst.write(chunk)
                 log.info("fetch_telegram_video: файл взят из volume: %s", cand)
                 return True
-        except OSError as e:
-            log.warning("fetch_telegram_video: candidate %s нечитаем: %s", cand, e)
+            except OSError as e:
+                log.warning("fetch_telegram_video: candidate %s нечитаем: %s", cand, e)
+        if scan < 2:
+            await asyncio.sleep(3)
     return False
+
+
+async def _log_volume_diagnostics(file_path: str) -> None:
+    """Диагностика полного провала скачивания (v0.4.72).
+
+    Логирует содержимое volume bot-api-data (2 уровня) и результаты basename-
+    поиска — по этому логу видно: файл физически отсутствует на диске сервера,
+    лежит в другом tokendir, или volume не примонтирован. Токен маскируется.
+    """
+    from app.utils.local_bot_api import _local_api_mount, _resolve_local_file_candidates
+
+    mount = _local_api_mount()
+    log.error(
+        "fetch_telegram_video: ДИАГНОСТИКА. file_path=%r, mount=%s (exists=%s, is_dir=%s)",
+        _mask_secret(file_path), mount, mount.exists(), mount.is_dir(),
+    )
+    try:
+        if mount.is_dir():
+            for entry in sorted(mount.iterdir())[:10]:
+                log.error("fetch_telegram_video: volume: %s", _mask_secret(str(entry)))
+                if entry.is_dir():
+                    for sub in sorted(entry.iterdir())[:8]:
+                        log.error(
+                            "fetch_telegram_video: volume:   %s", _mask_secret(str(sub))
+                        )
+    except OSError as e:
+        log.error("fetch_telegram_video: volume недоступен: %s", e)
+    try:
+        cands = [str(c) for c in _resolve_local_file_candidates(file_path)]
+        log.error("fetch_telegram_video: candidates=%s", [_mask_secret(c) for c in cands])
+    except Exception as e:  # noqa: BLE001
+        log.error("fetch_telegram_video: candidates не построены: %s", e)
 
 
 async def fetch_telegram_video(post_id: int) -> str:
@@ -233,12 +338,15 @@ async def fetch_telegram_video(post_id: int) -> str:
 
     Нужен для обработки постов из ЛС: у них есть только tg_file_id (файл не
     скачан). Стратегия (HTTP-варианты → volume-фолбэк):
-      1. До 3 попыток, в каждой — все варианты URL (форматы file_path
-         различаются между версиями local-bot-api).
+      1. До 3 попыток; в каждой — СВЕЖЕЕ getFile (файл мог появиться/сменить
+         формат пути) + все варианты URL (форматы file_path различаются между
+         версиями local-bot-api).
       2. Паузы между попытками: getFile возвращает путь сразу, а файл крупных
          видео local-bot-api может ещё докачивать на диск → 404 временами.
       3. Если HTTP не удался — потоковое чтение из volume bot-api-data,
-         примонтированного в контейнер bot (compose: bot-api-data:/app/bot-api-data:ro).
+         примонтированного в контейнер bot (compose: bot-api-data:/app/bot-api-data:ro),
+         тоже с ретраями и проверкой стабильности размера.
+      4. Полный провал → диагностика volume в лог (видно, есть ли файл физически).
     Бросает RuntimeError с человекочитаемым текстом.
     """
     post = await posts_repo.get_post(post_id)
@@ -250,25 +358,36 @@ async def fetch_telegram_video(post_id: int) -> str:
     from app.bot.runtime import get_bot
 
     bot = get_bot()
-    file_info = await bot.get_file(post["tg_file_id"])
-    if not file_info or not file_info.file_path:
-        raise RuntimeError("getFile вернул пустой file_path")
-
-    # Диагностика: формат file_path — ключ к разгадке 404 (токен маскируем).
-    log.info(
-        "fetch_telegram_video #%s: getFile file_path=%r", post_id,
-        _mask_secret(file_info.file_path),
-    )
 
     settings.media_dir.mkdir(parents=True, exist_ok=True)
-    ext = Path(file_info.file_path).suffix or ".mp4"
-    dest = Path(settings.media_dir) / f"tg_{post_id}{ext}"
+    dest = Path(settings.media_dir) / f"tg_{post_id}.mp4"
 
     import aiohttp  # noqa: F401 — для except ниже (ClientError)
 
-    urls = _download_url_variants(file_info.file_path)
     last_status: int | str = 0
+    last_file_path = ""
     for attempt in range(3):
+        # Свежий getFile в каждой попытке: путь может появиться/сменить формат
+        try:
+            file_info = await bot.get_file(post["tg_file_id"])
+        except Exception as e:  # noqa: BLE001 — сетевые/API-ошибки getFile
+            last_status = "getFile"
+            log.warning("fetch_telegram_video #%s: getFile не удался: %s", post_id, e)
+            await asyncio.sleep(3 + attempt * 4)
+            continue
+        if not file_info or not file_info.file_path:
+            last_status = "getFile"
+            log.warning("fetch_telegram_video #%s: getFile вернул пустой file_path", post_id)
+            await asyncio.sleep(3 + attempt * 4)
+            continue
+        last_file_path = file_info.file_path
+        # Диагностика: формат file_path — ключ к разгадке 404 (токен маскируем).
+        log.info(
+            "fetch_telegram_video #%s: попытка %d, getFile file_path=%r",
+            post_id, attempt + 1, _mask_secret(file_info.file_path),
+        )
+
+        urls = _download_url_variants(file_info.file_path)
         for url in urls:
             try:
                 status = await _http_download(url, dest)
@@ -292,11 +411,11 @@ async def fetch_telegram_video(post_id: int) -> str:
             log.warning(
                 "fetch_telegram_video #%s: HTTP %d → %s", post_id, status, _mask_secret(url)
             )
+        # Файл мог ещё докачиваться на диск local-bot-api — ждём и пробуем заново.
         if attempt < 2:
-            # Файл мог ещё докачиваться на диск local-bot-api — ждём и пробуем заново.
             await asyncio.sleep(2 + attempt * 3)
 
-    if await _copy_from_volume(file_info.file_path, dest):
+    if last_file_path and await _copy_from_volume(last_file_path, dest):
         await posts_repo.set_file_info(
             post_id, file_path=str(dest), file_size=dest.stat().st_size
         )
@@ -306,6 +425,7 @@ async def fetch_telegram_video(post_id: int) -> str:
         )
         return str(dest)
 
+    await _log_volume_diagnostics(last_file_path)
     raise RuntimeError(
         f"HTTP {last_status or 'сеть'} при скачивании файла "
         "(проверены все варианты URL и чтение из volume)"

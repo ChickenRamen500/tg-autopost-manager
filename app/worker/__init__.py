@@ -469,28 +469,15 @@ class Worker:
     async def _archive_post_safe(self, post_id: int) -> None:
         """Архивирует пост в служебный канал (если задан archive_channel).
 
-        Безопасная обёртка: ошибки архивации не роняют worker (archive не критичен).
-        - Для одиночных постов (без media_group_id) → archive_post сразу.
-        - Для альбомов (с media_group_id) → schedule_album_archive (debounce-таймер):
-          ждём пока все посты группы загрузятся, затем архивируем как один альбом.
-          Это важно для смешанных альбомов (фото mode B + видео mode A): фото
-          приходит сразу, видео скачивается 2-3 сек — без debounce фото архивировалось
-          бы отдельно от видео.
+        v0.4.72: делегирует в services.archive.ingest_archive — единая точка
+        входа, которая пропускает видео «нужна обработка» (не processed/skipped):
+        в архив уйдёт ОБРАБОТАННАЯ версия после завершения обработки
+        (archive_post_after_processing), а не оригинал.
         """
         try:
-            post = await posts_repo.get_post(post_id)
-            if not post or not post.get("file_path"):
-                return
+            from app.services.archive import ingest_archive
 
-            mgid = post.get("media_group_id")
-            if mgid:
-                # Альбом: используем debounce-таймер (ждём остальные посты группы)
-                from app.services.archive import schedule_album_archive
-                await schedule_album_archive(mgid)
-            else:
-                # Одиночный пост: архивируем сразу
-                from app.services.archive import archive_post
-                await archive_post(post, 0, [post.get("file_type", "document")])
+            await ingest_archive(post_id)
         except Exception as e:  # noqa: BLE001 — архивация не критична
             log.warning("Worker: архивация поста #%s не удалась: %s", post_id, e)
 

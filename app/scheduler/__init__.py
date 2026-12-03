@@ -500,8 +500,11 @@ async def _send_album_group(posts: list[dict[str, Any]], channel: dict[str, Any]
             fid = p.get("tg_file_id")
             file_path = p.get("file_path")
 
-            # Определяем источник медиа: tg_file_id (приоритет) или file_path (локальный файл)
-            if fid:
+            # Определяем источник медиа: tg_file_id (приоритет) или file_path (локальный файл).
+            # v0.4.72: обработанное видео (was_processed=1) — ТОЛЬКО по файлу:
+            # tg_file_id указывает на оригинал до замазывания/кропа (та же политика,
+            # что у _send_one_post — иначе альбом с обработанным видео уходил оригиналом).
+            if fid and not p.get("was_processed"):
                 media_obj = fid
             elif file_path:
                 # C1: проверка существования файла с той же логикой что в _send_one_post —
@@ -1250,5 +1253,12 @@ async def sweep_stale_video_awaiting() -> None:
                 "Обработка видео: пост #%s — ответ не получен 30 мин → «отправить как есть»",
                 post["id"],
             )
+            # v0.4.72: пост не архивировался на ингесте (ждал ответа) — архивируем сейчас.
+            try:
+                from app.services.archive import archive_post_after_processing
+
+                await archive_post_after_processing(post["id"])
+            except Exception as e:  # noqa: BLE001
+                log.warning("sweep_stale_video_awaiting: архивация #%s не удалась: %s", post["id"], e)
     except Exception as e:  # noqa: BLE001 — служебный джоб не должен шуметь
         log.warning("sweep_stale_video_awaiting: %s", e)

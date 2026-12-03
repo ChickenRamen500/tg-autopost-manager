@@ -379,19 +379,14 @@ async def quick_add_upload(
             )
 
     # Архивация в служебный канал (ТЗ §2.4.5, блок D).
-    # Для одиночных постов — архивируем сразу.
-    # Для альбомов (media_group_id) — используем debounce-таймер:
-    # расширение присылает N постов последовательно, ждём пока все загрузятся,
-    # затем архивируем как один send_media_group (а не N отдельных сообщений).
+    # v0.4.72: через ingest_archive — видео «нужна обработка» НЕ архивируется
+    # оригиналом (в архив уйдёт обработанная версия после обработки).
+    # Для альбомов ingest_archive сам ставит debounce-таймер (все посты группы
+    # последовательно приходят от расширения, затем архивируются одним send_media_group).
     try:
-        if media_group_id:
-            from app.services.archive import schedule_album_archive
-            await schedule_album_archive(media_group_id)
-        else:
-            from app.services.archive import archive_post
-            post_for_archive = await posts_repo.get_post(post_id)
-            if post_for_archive and post_for_archive.get("file_path"):
-                await archive_post(post_for_archive, 0, [guessed_type])
+        from app.services.archive import ingest_archive
+
+        await ingest_archive(post_id)
     except Exception as e:  # noqa: BLE001 — архивация не критична
         log.warning("quick_add_upload: архивация поста #%s не удалась: %s", post_id, e)
 
