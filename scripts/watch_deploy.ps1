@@ -17,6 +17,7 @@ param(
 $ErrorActionPreference = "Continue"
 
 $TriggerFile = Join-Path $ProjectDir "data\deploy.trigger"
+$RestartTriggerFile = Join-Path $ProjectDir "data\restart.trigger"
 $LogFile = Join-Path $ProjectDir "data\deploy.log"
 
 function Write-DeployLog {
@@ -122,6 +123,28 @@ Write-Host ""
 
 while ($true) {
     try {
+        # v0.4.69: auto-restart trigger (bot writes it when uptime >= configured hours).
+        # Graceful: docker compose restart sends SIGTERM first (stop_grace_period 90s),
+        # the app finishes in-flight work and shuts down cleanly, then container starts.
+        if (Test-Path $RestartTriggerFile) {
+            $content = Get-Content $RestartTriggerFile -ErrorAction SilentlyContinue
+            $reason = if ($content -and $content[0]) { $content[0] } else { "manual/auto" }
+            Remove-Item $RestartTriggerFile -Force -ErrorAction SilentlyContinue
+            Write-DeployLog "=== Restart triggered ($reason) ==="
+            Push-Location $ProjectDir
+            try {
+                $out = & $DockerExe compose restart -t 90 bot 2>&1 | Out-String
+                Write-DeployLog "docker restart bot: $($out.Trim())"
+                Start-Sleep -Seconds 10
+                $st = & $DockerExe compose ps 2>&1 | Out-String
+                Write-DeployLog "Status: $($st.Trim())"
+            } catch {
+                Write-DeployLog "docker restart error: $_"
+            }
+            Pop-Location
+            Write-DeployLog "=== Restart completed ==="
+        }
+
         if (Test-Path $TriggerFile) {
             $content = Get-Content $TriggerFile -ErrorAction SilentlyContinue
             $commit = if ($content -and $content[0]) { $content[0] } else { "unknown" }

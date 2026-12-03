@@ -1,0 +1,366 @@
+"""Видеоредактор через ffmpeg (v0.4.69): кроп, замазывание марок, сжатие, разрез.
+
+Страница «Обработка видео» хранит конфиг в posts.processing_config (JSON):
+    {
+      "crop":        {"left": 0, "right": 0, "top": 0, "bottom": 0},  # пиксели
+      "zones":       [{"x": 0.7, "y": 0.05, "w": 0.25, "h": 0.12,
+                       "mode": "blur" | "color", "color": "#ffffff"}],  # 0..1 от кадра
+      "quality":     "max" | "medium" | "small",
+      "split_minutes": 0 | N,        # разрезать на части по N минут (0 = не резать)
+      "keep_original": true | false  # что делать с оригом после обработки
+    }
+
+Замазывание (watermark removal):
+  - blur → split/crop/boxblur/overlay-цепочка (мягкое размытие зоны);
+  - color → drawbox:t=fill (белый/чёрный/произвольный цвет).
+Зоны задаются в НОРМИРОВАННЫХ координатах (0..1) исходного кадра и применяются
+ДО кропа (марка выжжена в исходнике; кроп затем отрезает края).
+
+Порядок фильтров: [замазывание зон] → [кроп] → [downscale сжатия] → сегменты.
+
+ffmpeg/ffprobe ставятся в docker-образ (docker/Dockerfile). В среде без ffmpeg
+функции бросают ProcessingError — вызывающий код помечает пост failed.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import shutil
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger("media.video_edit")
+
+FFMPEG_TIMEOUT_SECONDS = 3600  # 1 час — большие видео + re-encode
+FRAME_POSITIONS = (0.10, 0.35, 0.65, 0.90)  # 4 кадра: начало-середина-конец
+DEFAULT_FRAME_WIDTH = 640  # ширина JPG-кадра для редактора
+
+
+class ProcessingError(Exception):
+    """Ошибка обработки видео (показывается пользователю на странице обработки)."""
+
+
+def ffmpeg_available() -> bool:
+    return shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+
+
+async def _run(cmd: list[str], *, timeout: int) -> str:
+    """Запускает команду, возвращает stderr при успехе; бросает ProcessingError."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError as e:
+        raise ProcessingError(f"Не удалось запустить {cmd[0]}: {e}") from e
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError as e:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        raise ProcessingError(f"{cmd[0]} превысил таймаут {timeout} сек") from e
+    err = (stderr or b"").decode("utf-8", "replace")
+    if proc.returncode != 0:
+        raise ProcessingError(f"{cmd[0]} завершился с кодом {proc.returncode}: {err.strip()[-800:]}")
+    return err
+
+
+# ---------------------------------------------------------------------------
+# ffprobe / кадры
+# ---------------------------------------------------------------------------
+
+async def probe_video(path: str | Path) -> dict[str, Any]:
+    """Возвращает {'duration': float, 'width': int, 'height': int} — либо ProcessingError."""
+    if not ffmpeg_available():
+        raise ProcessingError("ffmpeg/ffprobe недоступны в этом окружении")
+    cmd = [
+        "ffprobe", "-v", "quiet", "-print_format", "json",
+        "-show_format", "-show_streams", str(path),
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+    except (OSError, TimeoutError) as e:
+        raise ProcessingError(f"ffprobe не ответил: {e}") from e
+    if proc.returncode != 0:
+        raise ProcessingError("ffprobe не смог прочитать файл (битое видео?)")
+    try:
+        data = json.loads(out.decode("utf-8", "replace"))
+        video_stream = next(s for s in data["streams"] if s.get("codec_type") == "video")
+        duration = float(data["format"].get("duration") or video_stream.get("duration") or 0)
+        return {
+            "duration": max(duration, 0.0),
+            "width": int(video_stream.get("width") or 0),
+            "height": int(video_stream.get("height") or 0),
+        }
+    except (KeyError, StopIteration, ValueError, TypeError) as e:
+        raise ProcessingError(f"Не удалось разобрать метаданные видео: {e}") from e
+
+
+async def extract_frames(
+    src: str | Path,
+    out_dir: str | Path,
+    *,
+    positions: tuple[float, ...] = FRAME_POSITIONS,
+    width: int = DEFAULT_FRAME_WIDTH,
+) -> list[Path]:
+    """Извлекает кадры на заданных долях длительности (0..1) для редактора зон.
+
+    Кадры сохраняются в out_dir/frames_{i}.jpg (затем перезаписываются — кэш).
+    Возвращает список путей (пустой, если ffmpeg недоступен — UI покажет уведомление).
+    """
+    src = Path(src)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    info = await probe_video(src)
+    duration = info["duration"]
+    if duration <= 0:
+        raise ProcessingError("Не удалось определить длительность видео")
+    paths: list[Path] = []
+    for i, pos in enumerate(positions):
+        ts = min(duration * pos, max(duration - 0.1, 0))
+        out = out_dir / f"frame_{i}.jpg"
+        await _run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-ss", f"{ts:.2f}", "-i", str(src),
+                "-frames:v", "1", "-vf", f"scale='min({width},iw)':-2",
+                "-q:v", "4", str(out),
+            ],
+            timeout=120,
+        )
+        paths.append(out)
+    return paths
+
+
+# ---------------------------------------------------------------------------
+# Фильтр-цепочка
+# ---------------------------------------------------------------------------
+
+def _clamp_zone_px(zx: float, zy: float, zw: float, zh: float, w: int, h: int) -> tuple[int, int, int, int]:
+    """Нормированные координаты → пиксели с клампом в границы кадра.
+
+    delogo/boxblur требуют, чтобы зона не выходила за кадр (ffmpeg падает
+    «x out of range»), поэтому клампим жёстко.
+    """
+    x = max(0, min(int(round(zx * w)), w - 1))
+    y = max(0, min(int(round(zy * h)), h - 1))
+    zw_px = max(2, min(int(round(zw * w)), w - x))
+    zh_px = max(2, min(int(round(zh * h)), h - y))
+    return x, y, zw_px, zh_px
+
+
+def _hex_to_ffmpeg_color(color: str) -> str:
+    """'#rrggbb' → '0xRRGGBB' (ffmpeg не понимает # в drawbox)."""
+    c = (color or "#ffffff").lstrip("#")
+    if len(c) != 6:
+        return "white"
+    return f"0x{c.upper()}"
+
+
+def build_filter_chain(
+    *,
+    width: int,
+    height: int,
+    crop: dict[str, int] | None,
+    zones: list[dict[str, Any]] | None,
+    max_height: int | None,
+) -> str | None:
+    """Собирает -vf фильтр-граф. None = фильтры не нужны (пойдёт stream copy).
+
+    Порядок: замазывание зон (координаты исходника) → кроп → downscale.
+    Все координаты заранее переводятся в ПИКСЕЛИ по данным ffprobe (без
+    выражений iw/ih внутри фильтров — совместимость со старыми ffmpeg).
+    Граф ВСЕГДА заканчивается безымянным выходом (ffmpeg авто-мапит его
+    в -map 0:v:0) — помеченные выходы без -map [label] ffmpeg отвергает.
+    """
+    # --- Собираем зоны ---
+    blur_parts: list[tuple[int, int, int, int]] = []
+    color_parts: list[str] = []
+    for z in zones or []:
+        mode = (z.get("mode") or "blur").lower()
+        try:
+            zx, zy = float(z.get("x", 0)), float(z.get("y", 0))
+            zw, zh = float(z.get("w", 0)), float(z.get("h", 0))
+        except (TypeError, ValueError):
+            continue
+        if zw <= 0 or zh <= 0:
+            continue
+        if mode == "color":
+            x, y, w, h = _clamp_zone_px(zx, zy, zw, zh, width, height)
+            color = _hex_to_ffmpeg_color(z.get("color"))
+            color_parts.append(f"drawbox=x={x}:y={y}:w={w}:h={h}:color={color}:t=fill")
+        else:
+            blur_parts.append(_clamp_zone_px(zx, zy, zw, zh, width, height))
+
+    # --- Хвост: кроп + downscale ---
+    tail: list[str] = []
+    if crop and any((crop.get(k) or 0) > 0 for k in ("left", "right", "top", "bottom")):
+        left = int(crop.get("left") or 0)
+        right = int(crop.get("right") or 0)
+        top = int(crop.get("top") or 0)
+        bottom = int(crop.get("bottom") or 0)
+        # Кроп не может съесть весь кадр (мин 16px остаётся).
+        w = max(16, width - left - right)
+        h = max(16, height - top - bottom)
+        x = min(left, width - w)
+        y = min(top, height - h)
+        tail.append(f"crop={w}:{h}:{x}:{y}")
+    if max_height:
+        tail.append(f"scale=-2:'min({max_height},ih)'")
+
+    base = "[0:v]"
+
+    # --- Только inline-зоны (drawbox) и/или хвост: простая цепочка ---
+    if not blur_parts:
+        items = color_parts + tail
+        if not items:
+            return None
+        return base + "," + ",".join(items)
+
+    # --- Есть blur-зоны: split/crop/boxblur/overlay-граф ---
+    segments: list[str] = []
+    head_items = list(color_parts)
+    head = base + ("," + ",".join(head_items) if head_items else "")
+    segments.append(head + f"split={len(blur_parts) + 1}[base]" + "".join(f"[bz{i}]" for i in range(len(blur_parts))))
+    cur = "base"
+    last_overlay = ""
+    for i, (x, y, w, h) in enumerate(blur_parts):
+        segments.append(
+            f"[bz{i}]crop={w}:{h}:{x}:{y},"
+            f"boxblur=luma_radius=14:luma_power=2:chroma_radius=7[blur{i}]"
+        )
+        if i < len(blur_parts) - 1:
+            segments.append(f"[{cur}][blur{i}]overlay={x}:{y}[ov{i}]")
+            cur = f"ov{i}"
+        else:
+            last_overlay = f"[{cur}][blur{i}]overlay={x}:{y}"
+    # Финальный выход — безымянный (авто-мап в выходной поток).
+    if tail:
+        segments.append(last_overlay + "," + ",".join(tail))
+    else:
+        segments.append(last_overlay)
+    return ";".join(segments)
+
+
+# ---------------------------------------------------------------------------
+# Качество
+# ---------------------------------------------------------------------------
+
+QUALITY_PRESETS: dict[str, dict[str, Any]] = {
+    # Максимальное качество: лёгкое сжатие без потери заметности.
+    "max": {"crf": 17, "preset": "medium", "audio": "192k", "max_height": None},
+    # «Немного пожать»: визуально почти то же, файл ощутимо меньше.
+    "medium": {"crf": 24, "preset": "veryfast", "audio": "128k", "max_height": 1080},
+    # «Сильно пожать»: быстро загрузить (700 МБ → ~100 МБ).
+    "small": {"crf": 30, "preset": "veryfast", "audio": "96k", "max_height": 720},
+}
+
+
+def normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
+    """Валидирует и нормализует конфиг из формы (защита от мусора в JSON)."""
+    crop_in = raw.get("crop") or {}
+
+    def _px(v: Any) -> int:
+        try:
+            return max(0, min(int(float(v)), 4000))
+        except (TypeError, ValueError):
+            return 0
+
+    zones_raw = raw.get("zones") or []
+    zones: list[dict[str, Any]] = []
+    for z in zones_raw[:12]:  # разумный предел зон
+        try:
+            x, y = float(z.get("x")), float(z.get("y"))
+            w, h = float(z.get("w")), float(z.get("h"))
+        except (TypeError, ValueError):
+            continue
+        if not (0 <= x < 1 and 0 <= y < 1 and 0 < w <= 1 and 0 < h <= 1):
+            continue
+        mode = "color" if str(z.get("mode", "")).lower() == "color" else "blur"
+        color = str(z.get("color") or "#ffffff")
+        zones.append({"x": x, "y": y, "w": w, "h": h, "mode": mode, "color": color})
+
+    quality = str(raw.get("quality") or "max").lower()
+    if quality not in QUALITY_PRESETS:
+        quality = "max"
+    try:
+        split_minutes = max(0, min(int(float(raw.get("split_minutes") or 0)), 600))
+    except (TypeError, ValueError):
+        split_minutes = 0
+    return {
+        "crop": {k: _px(crop_in.get(k)) for k in ("left", "right", "top", "bottom")},
+        "zones": zones,
+        "quality": quality,
+        "split_minutes": split_minutes,
+        "keep_original": bool(raw.get("keep_original", True)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Основная обработка
+# ---------------------------------------------------------------------------
+
+async def process_video(
+    src: str | Path,
+    config: dict[str, Any],
+    *,
+    work_dir: str | Path,
+) -> list[Path]:
+    """Обрабатывает видео по конфигу. Возвращает список выходных файлов (части).
+
+    - Нет фильтров и quality=max и без split → stream copy (1 файл, быстро).
+    - Иначе → re-encode через libx264 (фильтры: замазывание → кроп → downscale).
+    - split_minutes > 0 → сегментный вывод из N частей.
+    Оригинал НЕ трогается — решение о удалении принимает вызывающий код.
+    """
+    src = Path(src)
+    if not src.is_file():
+        raise ProcessingError(f"Исходный файл не найден: {src}")
+    cfg = normalize_config(config)
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    info = await probe_video(src)
+    vf = build_filter_chain(
+        width=info["width"],
+        height=info["height"],
+        crop=cfg["crop"],
+        zones=cfg["zones"],
+        max_height=QUALITY_PRESETS[cfg["quality"]]["max_height"],
+    )
+    split_sec = cfg["split_minutes"] * 60
+    needs_encode = vf is not None or cfg["quality"] != "max"
+    out_pattern = work_dir / "part_%03d.mp4"
+
+    args: list[str] = ["-i", str(src)]
+    if vf:
+        args += ["-vf", vf, "-map", "0:v:0", "-map", "0:a?"]
+    if needs_encode:
+        preset = QUALITY_PRESETS[cfg["quality"]]
+        args += [
+            "-c:v", "libx264", "-preset", preset["preset"], "-crf", str(preset["crf"]),
+            "-c:a", "aac", "-b:a", preset["audio"],
+            "-movflags", "+faststart",
+        ]
+    else:
+        args += ["-c", "copy"]
+    if split_sec > 0:
+        args += ["-f", "segment", "-segment_time", str(split_sec), "-reset_timestamps", "1"]
+    args += ["-y", str(out_pattern)]
+
+    await _run(["ffmpeg", "-hide_banner", "-loglevel", "error", *args], timeout=FFMPEG_TIMEOUT_SECONDS)
+
+    outs = sorted(work_dir.glob("part_*.mp4"))
+    if not outs:
+        raise ProcessingError("ffmpeg не создал выходных файлов")
+    for f in outs:
+        if f.stat().st_size == 0:
+            raise ProcessingError(f"Выходной файл пустой: {f.name}")
+    return outs

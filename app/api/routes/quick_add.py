@@ -68,6 +68,20 @@ class QuickAddRequest(BaseModel):
     # Все медиа одного поста получают одинаковый ID; если у очереди group_albums=True,
     # scheduler отправит их одним сообщением через send_media_group (ТЗ §2.1.1).
     media_group_id: str | None = Field(None, description="ID альбома (для send_media_group)")
+    # v0.4.69: «нужна обработка» (чекбокс в пикере расширения; по умолчанию выкл).
+    # Для видео пост уходит в раздел «Обработка видео» (кроп/замазывание марок),
+    # отправка блокируется до обработки. Для фото флаг игнорируется.
+    needs_processing: bool = Field(False, description="Видео требует обработки перед отправкой")
+
+
+def _checkbox_str(value: str | None) -> bool:
+    """FormData-чекбокс: '1'/'on'/'true' → True; отсутствует/пусто → False.
+
+    Расширение присылает '1'/'0' (String(checkbox)), веб-формы — 'on'/отсутствие.
+    """
+    if value is None:
+        return False
+    return str(value).strip().lower() in ("1", "on", "true", "yes")
 
 
 def _check_auth(provided_token: str | None, request: Request) -> None:
@@ -189,8 +203,22 @@ async def quick_add(body: QuickAddRequest, request: Request) -> dict[str, Any]:
     await tq_repo.enqueue(
         post_id,
         "download",
-        {"media_url": media_url, "page_url": body.url, "referer": body.referer, "site": source_type},
+        {
+            "media_url": media_url,
+            "page_url": body.url,
+            "referer": body.referer,
+            "site": source_type,
+            # v0.4.69: worker применит флаг к видео после скачивания (file_type
+            # известен точно только после скачивания/конвертации).
+            "needs_processing": bool(body.needs_processing),
+        },
     )
+    # Политика очереди (crop_video) применяется и здесь (для не-видео постов
+    # она ничего не сделает; для видео — если worker не установит флаг из payload).
+    try:
+        await posts_repo.apply_queue_video_policy(post_id)
+    except Exception as e:  # noqa: BLE001
+        log.warning("apply_queue_video_policy(#%s): %s", post_id, e)
     log.info("quick_add: пост #%s (%s) → очередь '%s'", post_id, source_type, queue_name)
     return {
         "success": True,
@@ -211,6 +239,7 @@ async def quick_add_upload(
     queue_id: str | None = Form(None),
     secret_token: str | None = Form(None),
     media_group_id: str | None = Form(None),
+    needs_processing: str | None = Form(None),
 ) -> dict[str, Any]:
     """Режим B (ТЗ §6.1.3, §9.5): расширение скачало файл браузером (cookies x.com)
     и прислало его через multipart/form-data.
@@ -328,6 +357,9 @@ async def quick_add_upload(
         tags=tag_list,
         status="pending",
         media_group_id=media_group_id,
+        # v0.4.69: чекбокс «нужна обработка» из пикера расширения (для видео).
+        needs_processing=(guessed_type == "video" and _checkbox_str(needs_processing)),
+        processing_status=("pending" if (guessed_type == "video" and _checkbox_str(needs_processing)) else None),
     )
 
     # pHash для изображений: визуальный дедуп (ТЗ §2.4.3)

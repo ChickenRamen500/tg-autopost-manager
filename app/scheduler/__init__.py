@@ -16,6 +16,7 @@ import asyncio
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -966,6 +967,16 @@ async def send_post_from_queue(queue_id: int) -> None:
                     f"пост(ов) ещё качаются (new/downloading), ждём полной готовности — пропуск тика.",
                 )
                 return
+            # v0.4.69: часть альбома — видео, требующее обработки → ждём,
+            # иначе альбом уйдёт без него (обработанное уйдёт раньше отдельно).
+            unprocessed = await posts_repo.count_album_unprocessed(queue_id, mgid)
+            if unprocessed:
+                _log_skip(
+                    queue_id, "album_unprocessed_video",
+                    f"Очередь #{queue_id} «{queue['name']}»: альбом {mgid} — {unprocessed} "
+                    f"видео ждёт обработки (кроп/замазывание) — альбом ждёт, страница «Обработка видео».",
+                )
+                return
             # Отправляем весь альбом одним вызовом (C3-ready: unready проверен выше)
             await _deliver_album_with_retries(album_posts, channel, queue)
             return
@@ -1000,6 +1011,15 @@ async def send_post_now(post_id: int) -> str:
         return f"Пост #{post_id} ещё скачивается — ручная отправка отклонена"
     if status not in ("pending", "failed"):
         return f"Пост #{post_id} в статусе '{status}' — ручная отправка отклонена"
+    # v0.4.69: видео с флагом «нужна обработка» не уходит, пока ffmpeg не
+    # отработал (или пользователь явно отказался: skipped).
+    pstat = post.get("processing_status")
+    if post.get("needs_processing") and pstat not in ("processed", "skipped"):
+        return (
+            f"Пост #{post_id}: видео требует обработки (кроп/замазывание марок), "
+            f"но ещё не обработано (processing_status={pstat or 'не задан'}). "
+            f"Страница «Обработка видео» в вебе."
+        )
 
     queue_id = post.get("queue_id")
     if not queue_id:
@@ -1028,6 +1048,13 @@ async def send_post_now(post_id: int) -> str:
             return (
                 f"Альбом {mgid} не готов: {unready} пост(ов) ещё качаются "
                 f"(new/downloading) — попробуйте позже"
+            )
+        # v0.4.69: часть альбома — необработанное видео → отказ (не дробим альбом)
+        unprocessed = await posts_repo.count_album_unprocessed(queue_id, mgid)
+        if unprocessed:
+            return (
+                f"Альбом {mgid} ждёт обработки видео: {unprocessed} видео ещё "
+                f"не обработано — страница «Обработка видео»"
             )
         album_posts = await posts_repo.find_album_posts(queue_id, mgid, limit=10)
         if post not in album_posts:
@@ -1108,6 +1135,25 @@ async def setup_scheduler_async() -> AsyncIOScheduler:
         )
     if not queues:
         log.info("Активных очередей нет — scheduler пустой")
+
+    # Служебные джобы (v0.4.69): автоперезапуск контейнера + свип неотвеченных
+    # вопросов «нужна обработка видео?» из ЛС. Регистрируются один раз.
+    sched.add_job(
+        check_auto_restart,
+        trigger=IntervalTrigger(minutes=5),
+        id="auto_restart_watch",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+    )
+    sched.add_job(
+        sweep_stale_video_awaiting,
+        trigger=IntervalTrigger(minutes=5),
+        id="video_awaiting_sweep",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+    )
     return sched
 
 
@@ -1125,3 +1171,84 @@ async def reload_scheduler() -> int:
     await setup_scheduler_async()
     queue_jobs = [j for j in sched.get_jobs() if j.id.startswith("queue_")]
     return len(queue_jobs)
+
+
+# ---------------------------------------------------------------------------
+# Автоперезапуск контейнера (v0.4.69) + свип неотвеченных «нужна обработка?»
+# ---------------------------------------------------------------------------
+
+# Момент старта процесса (monotonic) — uptime для автоперезапуска.
+_PROCESS_STARTED_AT = time.monotonic()
+# Защита от повторной записи триггера, пока хост не перезапустил контейнер.
+_last_restart_trigger_written: float = 0.0
+
+
+async def check_auto_restart() -> None:
+    """Проверяет uptime контейнера против настройки restart_interval_hours.
+
+    Если задано N>0 часов и процесс живёт дольше — создаёт data/restart.trigger,
+    который подхватывает host-watcher (watch_deploy.ps1) и делает
+    `docker compose restart bot` (аккуратный SIGTERM → graceful shutdown → старт).
+    Настройка меняется в вебе (раздел «Настройки» на Дашборде); 0 = выкл.
+    """
+    global _last_restart_trigger_written
+    try:
+        from app.repositories import app_settings as app_settings_repo
+
+        raw = await app_settings_repo.get("restart_interval_hours", "0")
+        hours = int(str(raw).strip() or "0")
+    except (ValueError, TypeError):
+        hours = 0
+    if hours <= 0:
+        return
+    uptime_hours = (time.monotonic() - _PROCESS_STARTED_AT) / 3600.0
+    if uptime_hours < hours:
+        return
+    # Уже писали триггер недавно — хост не перезапустил (watcher выключен?)
+    # — не спамим, ждём ещё один интервал.
+    if time.monotonic() - _last_restart_trigger_written < 900:
+        return
+    trigger = Path(settings.data_dir) / "restart.trigger"
+    try:
+        Path(settings.data_dir).mkdir(parents=True, exist_ok=True)
+        trigger.write_text(
+            f"auto-restart after {hours}h (uptime {uptime_hours:.1f}h) at {time.time():.0f}",
+            encoding="utf-8",
+        )
+        _last_restart_trigger_written = time.monotonic()
+        log.warning(
+            "Автоперезапуск: uptime %.1f ч >= %d ч — создан %s, хост перезапустит контейнер "
+            "(docker compose restart bot, graceful)",
+            uptime_hours, hours, trigger,
+        )
+    except OSError as e:
+        log.error("Автоперезапуск: не удалось создать триггер: %s", e)
+
+
+async def sweep_stale_video_awaiting() -> None:
+    """Автоответ «Нет» на вопрос «нужна обработка?» — видео ждало ответа > 30 мин.
+
+    «Из лички по умолчанию выкл»: если пользователь не ответил на инлайн-кнопки,
+    видео уходит в очередь как есть (не блокируется навсегда).
+    """
+    try:
+        from app.repositories import app_settings as app_settings_repo
+        from app.repositories import posts as posts_repo
+
+        raw = await app_settings_repo.get("ask_video_processing_dm", "1")
+        ask_enabled = str(raw).strip() != "0"
+        if not ask_enabled:
+            return
+        stale = await posts_repo.list_stale_awaiting(minutes=30)
+        for post in stale:
+            await posts_repo.set_processing_flags(
+                post["id"],
+                needs_processing=False,
+                processing_status="skipped",
+            )
+            log.info(
+                "Обработка видео: пост #%s — ответ не получен 30 мин → «отправить как есть»",
+                post["id"],
+            )
+    except Exception as e:  # noqa: BLE001 — служебный джоб не должен шуметь
+        log.warning("sweep_stale_video_awaiting: %s", e)

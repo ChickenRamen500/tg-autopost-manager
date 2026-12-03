@@ -20,6 +20,7 @@ from aiogram import F, Router
 from aiogram.types import (
     Animation,
     Audio,
+    CallbackQuery,
     Document,
     Message,
     PhotoSize,
@@ -343,6 +344,26 @@ async def receive_media(message: Message, user: dict | None = None) -> None:
     queue_id = await route_post(source["source_type"], source["source_id"], tags)
 
     has_file_unique = bool(media.get("file_unique_id"))
+
+    # v0.4.69: видео из ЛС (не пересылка из канала) — спрашиваем «нужна обработка?».
+    # По умолчанию выкл, но спрашиваем: пост создаётся в режиме awaiting_decision
+    # (не отправляется), пользователь отвечает кнопками. Без ответа 30 минут →
+    # авто-«Нет» (sweep_stale_video_awaiting). Для альбомов не спрашиваем (спам).
+    is_dm_video = (
+        media["file_type"] == "video"
+        and source["source_type"] in ("telegram_direct", "telegram_user")
+        and not media_group_id
+    )
+    needs_processing = False
+    processing_status = None
+    if is_dm_video:
+        from app.repositories import app_settings as app_settings_repo
+
+        ask_enabled = str(await app_settings_repo.get("ask_video_processing_dm", "1")) != "0"
+        if ask_enabled:
+            needs_processing = True
+            processing_status = "awaiting_decision"
+
     post_id = await posts_repo.create_post(
         source_type=source["source_type"],
         source_id=source["source_id"],
@@ -356,6 +377,8 @@ async def receive_media(message: Message, user: dict | None = None) -> None:
         tags=tags,
         queue_id=queue_id,
         status="pending",
+        needs_processing=needs_processing,
+        processing_status=processing_status,
         media_group_id=media_group_id,
         on_conflict_file_unique_do_nothing=has_file_unique,
     )
@@ -388,6 +411,27 @@ async def receive_media(message: Message, user: dict | None = None) -> None:
         await _safe_answer(message,
             f"⚠️ Пост #{post_id}: возможный визуальный дубликат (pHash). "
             f"Похожие посты: {dupe_ids}. Пост помечен для проверки.",
+            reply_to_message_id=message.message_id,
+        )
+
+    # v0.4.69: политика очереди (crop_video) — видео в очереди с настройкой
+    # «нужна обработка» уходит в раздел «Обработка видео».
+    if queue_id is not None and not needs_processing:
+        try:
+            await posts_repo.apply_queue_video_policy(post_id)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("apply_queue_video_policy(#%s): %s", post_id, e)
+
+    # v0.4.69: вопрос «нужна обработка видео?» для видео из ЛС.
+    if needs_processing and processing_status == "awaiting_decision":
+        from app.bot.keyboards import builder as kb
+
+        await _safe_answer(
+            message,
+            "🎬 Видео получено. Нужна обработка (кроп / замазывание марок / сжатие / разрез)?\n"
+            f"Пост #{post_id}. Пока не ответите — видео не отправляется; "
+            "без ответа 30 минут уйдёт как есть.",
+            reply_markup=kb.ask_video_processing(post_id),
             reply_to_message_id=message.message_id,
         )
 
@@ -447,6 +491,11 @@ async def receive_media(message: Message, user: dict | None = None) -> None:
     else:
         from app.repositories import queues as queues_repo
 
+        # Если пост ждёт ответа «нужна обработка?» — вопрос уже отправлен выше,
+        # дублировать «✓ Пост → очередь» не нужно (пользователь увидит статус после ответа).
+        if needs_processing and processing_status == "awaiting_decision":
+            logger.info("Пост #%s ждёт ответа «нужна обработка?» — стандартное сообщение пропущено", post_id)
+            return
         queue = await queues_repo.get_queue(queue_id)
         qname = queue["name"] if queue else f"#{queue_id}"
         # Если пост помечен possible_duplicate (pHash-дедуп), он не встанет в
@@ -475,3 +524,71 @@ async def receive_text(message: Message, user: dict | None = None) -> None:
     """Текст без команды — сохраняем как возможный caption-черновик во Входящие (ТЗ §2.1.1 п.1 'Текст')."""
     # Текст сам по себе не создаёт пост (нет медиа), но логируем для будущего
     logger.info("Текст без медиа от user=%s — игнорируется", getattr(message.from_user, "id", None))
+
+
+# ===========================================================================
+# v0.4.69: колбэки вопроса «нужна обработка видео?» (vproc:yes/{id}, vproc:no/{id})
+# ===========================================================================
+
+
+@router.callback_query(F.data.startswith("vproc:yes:"))
+async def cb_vproc_yes(call: CallbackQuery) -> None:
+    """«Да, на обработку»: видео уходит в раздел «Обработка видео» (в вебе),
+    отправка заблокирована до обработки ffmpeg (кроп/замазывание марок)."""
+    post_id = _parse_post_id(call, prefix="vproc:yes:")
+    if post_id is None:
+        return
+    post = await posts_repo.get_post(post_id)
+    if post is None:
+        await call.answer("Пост не найден", show_alert=True)
+        return
+    if post.get("status") == "sent":
+        await call.answer("Видео уже отправлено — обработка бессмысленна", show_alert=True)
+        return
+    await posts_repo.set_processing_flags(
+        post_id, needs_processing=True, processing_status="pending"
+    )
+    logger.info("Видео #%s: пользователь выбрал ОБРАБОТКУ (→ раздел «Обработка видео»)", post_id)
+    if call.message:
+        try:
+            await call.message.edit_text(
+                f"🎬 Пост #{post_id} отправлен в раздел «Обработка видео» (веб-интерфейс). "
+                "Отправка заблокирована до обработки: кроп / замазывание марок / сжатие / разрез.",
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    await call.answer("Видео на обработку — открой веб → Обработка видео")
+
+
+@router.callback_query(F.data.startswith("vproc:no:"))
+async def cb_vproc_no(call: CallbackQuery) -> None:
+    """«Нет, как есть»: снимаем флаг — видео сразу eligible к отправке."""
+    post_id = _parse_post_id(call, prefix="vproc:no:")
+    if post_id is None:
+        return
+    post = await posts_repo.get_post(post_id)
+    if post is None:
+        await call.answer("Пост не найден", show_alert=True)
+        return
+    await posts_repo.set_processing_flags(
+        post_id, needs_processing=False, processing_status="skipped"
+    )
+    logger.info("Видео #%s: пользователь выбрал БЕЗ обработки (→ обычная очередь)", post_id)
+    if call.message:
+        try:
+            await call.message.edit_text(
+                f"➡️ Пост #{post_id} уйдёт в очередь как есть (без обработки).",
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    await call.answer("ОК — без обработки")
+
+
+def _parse_post_id(call: CallbackQuery, *, prefix: str) -> int | None:
+    """Парсит id поста из callback_data вида '<prefix><id>'."""
+    data = call.data or ""
+    raw = data[len(prefix):] if data.startswith(prefix) else ""
+    try:
+        return int(raw)
+    except (ValueError, TypeError):
+        return None

@@ -1,0 +1,476 @@
+{% extends "base.html" %}
+
+{% block title %}Обработка видео #{{ post.id }} — TG Media Queue Bot{% endblock %}
+
+{% block extra_head %}
+<style>
+    .vproc-frame-wrap { position: relative; display: inline-block; max-width: 100%; user-select: none; }
+    .vproc-frame-wrap img { max-width: 100%; display: block; border-radius: 6px; border: 1px solid var(--bs-border-color); }
+    .vproc-canvas { position: absolute; inset: 0; cursor: crosshair; }
+    .vproc-zone-item { display: flex; align-items: center; gap: .5rem; padding: .35rem .6rem; border: 1px solid var(--bs-border-color); border-radius: 6px; }
+    .vproc-swatch { width: 22px; height: 16px; border: 1px solid #999; border-radius: 3px; flex: 0 0 auto; }
+    .vproc-drawing { outline: 2px dashed var(--bs-primary); }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+    <h1 class="h3 mb-0"><i class="bi bi-sliders2"></i> Обработка видео #{{ post.id }}</h1>
+    <span class="badge {{ post.pstatus_badge }}">{{ post.pstatus_label }}</span>
+</div>
+<p class="text-muted small">
+    Источник: {{ post.source_type }} · Очередь: {% if queue_name %}<a href="/queues/{{ post.queue_id }}">{{ queue_name }}</a>{% else %}Входящие{% endif %}
+    {% if probe.duration %} · Длительность: {{ '%.1f'|format(probe.duration) }} сек · {{ probe.width }}×{{ probe.height }} px{% endif %}
+    {% if post.file_size %} · {{ (post.file_size / 1048576) | round(1) }} МБ{% endif %}
+</p>
+
+{% if not ffmpeg_ok %}
+<div class="alert alert-warning">
+    <i class="bi bi-exclamation-triangle"></i> {{ ffmpeg_err }}
+    {% if not post.file_path or post.source_type in ('telegram_direct', 'telegram_user', 'telegram_channel') %}
+    {% if post.tg_file_id %}
+    <form method="post" action="/web/processing/{{ post.id }}/fetch" class="mt-2" id="vproc-fetch-form">
+        <button type="submit" class="btn btn-primary btn-sm" id="vproc-fetch-btn">
+            <i class="bi bi-download"></i> Скачать файл для обработки
+        </button>
+        <span class="small text-muted ms-2" id="vproc-fetch-hint">Скачивание может занять несколько минут для больших видео.</span>
+    </form>
+    {% endif %}
+    {% endif %}
+</div>
+{% endif %}
+
+{% if post.processing_error %}
+<div class="alert alert-danger">
+    <strong>Последняя ошибка обработки:</strong>
+    <pre class="small mb-0 text-wrap" style="white-space: pre-wrap;">{{ post.processing_error }}</pre>
+</div>
+{% endif %}
+
+{% if ffmpeg_ok and probe.duration %}
+<div class="row g-4">
+    <div class="col-lg-7">
+        <div class="card h-100">
+            <div class="card-header"><i class="bi bi-camera-reels"></i> Кадры видео — рисуйте прямоугольники для замазывания марок</div>
+            <div class="card-body">
+                <ul class="nav nav-pills mb-2" id="vproc-frame-tabs">
+                    {% for f in frames %}
+                    <li class="nav-item">
+                        <button type="button" class="nav-link {% if loop.first %}active{% endif %}" data-idx="{{ f.idx }}">
+                            {% if loop.first %}начало{% elif loop.index == 2 %}⅓{% elif loop.index == 3 %}⅔{% else %}конец{% endif %}
+                        </button>
+                    </li>
+                    {% endfor %}
+                </ul>
+                <div class="vproc-frame-wrap" id="vproc-frame-wrap">
+                    <img id="vproc-frame-img" src="{{ frames[0].url }}" alt="Кадр видео">
+                    <canvas id="vproc-canvas" class="vproc-canvas"></canvas>
+                </div>
+                <p class="small text-muted mt-2 mb-0">
+                    Зоны применяются ко всему видео (марки обычно статичны). Выберите режим
+                    «Размытие» или «Цветной прямоугольник», при необходимости цвет — и
+                    обведите зону мышью на любом кадре. Кадры переключаются сверху.
+                </p>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-lg-5">
+        <div class="card mb-4">
+            <div class="card-header"><i class="bi bi-crop"></i> Кроп (пиксели с каждой стороны)</div>
+            <div class="card-body">
+                <div class="row g-2">
+                    <div class="col-6">
+                        <label class="form-label small mb-1" for="crop-left">Слева</label>
+                        <input type="number" min="0" max="4000" class="form-control form-control-sm" id="crop-left"
+                               value="{{ config.crop.left if config.crop else 0 }}" data-crop="left">
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label small mb-1" for="crop-right">Справа</label>
+                        <input type="number" min="0" max="4000" class="form-control form-control-sm" id="crop-right"
+                               value="{{ config.crop.right if config.crop else 0 }}" data-crop="right">
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label small mb-1" for="crop-top">Сверху</label>
+                        <input type="number" min="0" max="4000" class="form-control form-control-sm" id="crop-top"
+                               value="{{ config.crop.top if config.crop else 0 }}" data-crop="top">
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label small mb-1" for="crop-bottom">Снизу</label>
+                        <input type="number" min="0" max="4000" class="form-control form-control-sm" id="crop-bottom"
+                               value="{{ config.crop.bottom if config.crop else 0 }}" data-crop="bottom">
+                    </div>
+                </div>
+                <div class="small text-muted mt-2" id="vproc-crop-result">—</div>
+            </div>
+        </div>
+
+        <div class="card mb-4">
+            <div class="card-header"><i class="bi bi-eraser"></i> Замазывание марок (водяных знаков)</div>
+            <div class="card-body">
+                <div class="d-flex flex-wrap gap-3 align-items-center mb-2">
+                    <div class="form-check">
+                        <input class="form-check-input" type="radio" name="vproc-mode" id="mode-blur" value="blur" checked>
+                        <label class="form-check-label small" for="mode-blur">Размытие</label>
+                    </div>
+                    <div class="form-check">
+                        <input class="form-check-input" type="radio" name="vproc-mode" id="mode-color" value="color">
+                        <label class="form-check-label small" for="mode-color">Цветной прямоугольник</label>
+                    </div>
+                    <label class="d-flex align-items-center gap-1 small mb-0" id="vproc-color-wrap" style="visibility:hidden;">
+                        Цвет: <input type="color" id="vproc-color" value="#000000" class="form-control form-control-color form-control-sm p-0">
+                    </label>
+                </div>
+                <div id="vproc-zones-list" class="d-flex flex-column gap-2 mb-2"></div>
+                <div class="small text-muted">Зон: <span id="vproc-zone-count">0</span>. Нарисуйте прямоугольник на кадре слева.</div>
+            </div>
+        </div>
+
+        <div class="card mb-4">
+            <div class="card-header"><i class="bi bi-file-earmark-arrow-down"></i> Качество и разрез</div>
+            <div class="card-body">
+                <label class="form-label small mb-1" for="quality">Качество</label>
+                <select class="form-select form-select-sm mb-3" id="quality">
+                    <option value="max" {% if config.quality == 'max' or not config.quality %}selected{% endif %}>Максимальное (почти без потерь)</option>
+                    <option value="medium" {% if config.quality == 'medium' %}selected{% endif %}>Немного пожать (файл ощутимо меньше)</option>
+                    <option value="small" {% if config.quality == 'small' %}selected{% endif %}>Сильно пожать (быстрая загрузка)</option>
+                </select>
+                <label class="form-label small mb-1" for="split-minutes">
+                    Разрез видео: длительность одной части (минут, 0 = не резать)
+                </label>
+                <input type="number" min="0" max="600" class="form-control form-control-sm" id="split-minutes"
+                       value="{{ config.split_minutes if config.split_minutes else 0 }}">
+                <div class="small text-muted mt-2" id="vproc-split-hint"></div>
+            </div>
+        </div>
+
+        <form method="post" action="/web/processing/{{ post.id }}/process" id="vproc-form">
+            <input type="hidden" name="zones" id="zones-json" value='{{ (config.zones if config.zones else []) | tojson }}'>
+            <input type="hidden" name="quality" id="quality-hidden" value="{{ config.quality or 'max' }}">
+            <input type="hidden" name="split_minutes" id="split-hidden" value="{{ config.split_minutes or 0 }}">
+            <input type="hidden" name="crop_left" id="crop-left-hidden" value="{{ config.crop.left if config.crop else 0 }}">
+            <input type="hidden" name="crop_right" id="crop-right-hidden" value="{{ config.crop.right if config.crop else 0 }}">
+            <input type="hidden" name="crop_top" id="crop-top-hidden" value="{{ config.crop.top if config.crop else 0 }}">
+            <input type="hidden" name="crop_bottom" id="crop-bottom-hidden" value="{{ config.crop.bottom if config.crop else 0 }}">
+            <div class="d-flex flex-wrap gap-2">
+                <button type="button" class="btn btn-primary" id="vproc-run-btn" {% if running %}disabled{% endif %}>
+                    <i class="bi bi-play-fill"></i> {% if running %}Обработка идёт…{% else %}Обработать{% endif %}
+                </button>
+                <a href="/processing" class="btn btn-outline-secondary">Назад</a>
+            </div>
+        </form>
+        {% if post.pstatus in ('pending', 'awaiting_decision', 'failed') %}
+        <form method="post" action="/web/processing/{{ post.id }}/skip" class="mt-2"
+              onsubmit="return confirm('Отправить это видео БЕЗ обработки?')">
+            <button type="submit" class="btn btn-outline-secondary btn-sm">Отправить без обработки</button>
+        </form>
+        {% endif %}
+
+        {% if post.pstatus == 'failed' or post.pstatus == 'processed' %}
+        <form method="post" action="/web/processing/{{ post.id }}/retry" class="mt-2">
+            <button type="submit" class="btn btn-outline-warning btn-sm">Вернуть в очередь обработки</button>
+        </form>
+        {% endif %}
+    </div>
+</div>
+{% endif %}
+
+{# Модалка: что делать с оригиналом #}
+<div class="modal fade" id="vproc-orig-modal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">Что делать с оригиналом?</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Закрыть"></button>
+            </div>
+            <div class="modal-body">
+                <p class="small text-muted mb-3">После успешной обработки исходный файл ({{ post.file_path | default('') }}) …</p>
+                <div class="d-grid gap-2">
+                    <button type="button" class="btn btn-primary" data-keep="1">
+                        <i class="bi bi-hdd"></i> Оставить на диске
+                    </button>
+                    <button type="button" class="btn btn-outline-danger" data-keep="0">
+                        <i class="bi bi-trash"></i> Удалить с диска (останется только обработанная версия)
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+(function () {
+    "use strict";
+    var postId = {{ post.id }};
+    var probeW = {{ probe.width or 1280 }}, probeH = {{ probe.height or 720 }};
+    var probeDur = {{ probe.duration or 0 }};
+
+    // --- Состояние ---
+    var zones = [];
+    try { zones = JSON.parse(document.getElementById("zones-json").value) || []; } catch (e) { zones = []; }
+    zones.forEach(function (z) {
+        if (!z.color) z.color = "#000000";
+        if (!z.mode) z.mode = "blur";
+    });
+
+    var img = document.getElementById("vproc-frame-img");
+    var canvas = document.getElementById("vproc-canvas");
+    var wrap = document.getElementById("vproc-frame-wrap");
+    if (!img || !canvas) return;
+    var ctx2d = canvas.getContext("2d");
+    var currentMode = "blur";
+    var drawing = null; // {x0,y0,x1,y1} в нормированных координатах
+
+    // --- Отрисовка кадра: зоны + рамка кропа ---
+    function drawOverlay() {
+        var w = img.clientWidth, h = img.clientHeight;
+        if (!w || !h) return;
+        if (canvas.width !== w) canvas.width = w;
+        if (canvas.height !== h) canvas.height = h;
+        ctx2d.clearRect(0, 0, w, h);
+
+        zones.forEach(function (z, i) {
+            var zx = z.x * w, zy = z.y * h, zw = z.w * w, zh = z.h * h;
+            if (z.mode === "color") {
+                ctx2d.fillStyle = z.color + "CC";
+            } else {
+                ctx2d.fillStyle = "rgba(255, 214, 10, 0.45)";
+            }
+            ctx2d.fillRect(zx, zy, zw, zh);
+            ctx2d.strokeStyle = z.mode === "color" ? "#fff" : "#e0a800";
+            ctx2d.lineWidth = 2;
+            ctx2d.strokeRect(zx, zy, zw, zh);
+            ctx2d.fillStyle = "#000";
+            ctx2d.font = "bold 13px sans-serif";
+            ctx2d.fillText(String(i + 1), zx + 4, zy + 16);
+        });
+
+        // Рамка кропа (пунктир)
+        var cl = cropVal("left"), cr = cropVal("right"), ct = cropVal("top"), cb = cropVal("bottom");
+        if (cl || cr || ct || cb) {
+            var x = (cl / probeW) * w, y = (ct / probeH) * h;
+            var rw = w - x - (cr / probeW) * w, rh = h - y - (cb / probeH) * h;
+            if (rw > 4 && rh > 4) {
+                ctx2d.setLineDash([6, 4]);
+                ctx2d.strokeStyle = "rgba(255,255,255,0.9)";
+                ctx2d.lineWidth = 1.5;
+                ctx2d.strokeRect(x, y, rw, rh);
+                ctx2d.setLineDash([]);
+                // затемняем обрезаемое
+                ctx2d.fillStyle = "rgba(0,0,0,0.45)";
+                ctx2d.fillRect(0, 0, w, y);
+                ctx2d.fillRect(0, y + rh, w, h - y - rh);
+                ctx2d.fillRect(0, y, x, rh);
+                ctx2d.fillRect(x + rw, y, w - x - rw, rh);
+            }
+        }
+
+        // Текущий прямоугольник при рисовании
+        if (drawing) {
+            var dx = Math.min(drawing.x0, drawing.x1) * w, dy = Math.min(drawing.y0, drawing.y1) * h;
+            var dw = Math.abs(drawing.x1 - drawing.x0) * w, dh = Math.abs(drawing.y1 - drawing.y0) * h;
+            ctx2d.fillStyle = currentMode === "color" ? hexToRgba(colorInput.value, 0.4) : "rgba(255,214,10,0.4)";
+            ctx2d.fillRect(dx, dy, dw, dh);
+            ctx2d.strokeStyle = "#00e5ff";
+            ctx2d.lineWidth = 2;
+            ctx2d.strokeRect(dx, dy, dw, dh);
+        }
+    }
+
+    function hexToRgba(hex, a) {
+        var c = (hex || "#000000").replace("#", "");
+        if (c.length !== 6) c = "000000";
+        return "rgba(" + parseInt(c.substr(0, 2), 16) + "," + parseInt(c.substr(2, 2), 16) + "," + parseInt(c.substr(4, 2), 16) + "," + a + ")";
+    }
+
+    function cropVal(side) {
+        var el = document.querySelector('[data-crop="' + side + '"]');
+        return Math.max(0, parseInt(el && el.value || 0, 10) || 0);
+    }
+
+    // --- Рисование зоны мышью ---
+    function normPos(ev) {
+        var r = img.getBoundingClientRect();
+        return {
+            x: Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width)),
+            y: Math.min(1, Math.max(0, (ev.clientY - r.top) / r.height)),
+        };
+    }
+    var pointerDown = false;
+    canvas.addEventListener("mousedown", function (ev) {
+        ev.preventDefault();
+        var p = normPos(ev);
+        pointerDown = true;
+        drawing = { x0: p.x, y0: p.y, x1: p.x, y1: p.y };
+        drawOverlay();
+    });
+    canvas.addEventListener("mousemove", function (ev) {
+        if (!pointerDown || !drawing) return;
+        var p = normPos(ev);
+        drawing.x1 = p.x; drawing.y1 = p.y;
+        drawOverlay();
+    });
+    window.addEventListener("mouseup", function () {
+        if (!pointerDown || !drawing) return;
+        pointerDown = false;
+        var x = Math.min(drawing.x0, drawing.x1), y = Math.min(drawing.y0, drawing.y1);
+        var w = Math.abs(drawing.x1 - drawing.x0), h = Math.abs(drawing.y1 - drawing.y0);
+        drawing = null;
+        if (w > 0.01 && h > 0.01) {
+            zones.push({ x: +x.toFixed(4), y: +y.toFixed(4), w: +w.toFixed(4), h: +h.toFixed(4),
+                         mode: currentMode, color: currentMode === "color" ? colorInput.value : null });
+            renderZoneList();
+        }
+        drawOverlay();
+    });
+
+    // --- Переключение кадров ---
+    document.querySelectorAll("#vproc-frame-tabs .nav-link").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            document.querySelectorAll("#vproc-frame-tabs .nav-link").forEach(function (b) { b.classList.remove("active"); });
+            btn.classList.add("active");
+            var idx = parseInt(btn.dataset.idx, 10);
+            var baseUrl = "/web/processing/" + postId + "/frame/";
+            img.src = baseUrl + idx + "?v=" + Date.now(); // cache-bust
+        });
+    });
+    img.addEventListener("load", drawOverlay);
+    window.addEventListener("resize", drawOverlay);
+
+    // --- Режим/цвет ---
+    var colorInput = document.getElementById("vproc-color");
+    var colorWrap = document.getElementById("vproc-color-wrap");
+    document.querySelectorAll('input[name="vproc-mode"]').forEach(function (r) {
+        r.addEventListener("change", function () {
+            currentMode = r.value;
+            colorWrap.style.visibility = currentMode === "color" ? "visible" : "hidden";
+        });
+    });
+
+    // --- Список зон ---
+    var zoneList = document.getElementById("vproc-zones-list");
+    var zoneCount = document.getElementById("vproc-zone-count");
+    function renderZoneList() {
+        zoneList.innerHTML = "";
+        zones.forEach(function (z, i) {
+            var item = document.createElement("div");
+            item.className = "vproc-zone-item";
+            var swatch = document.createElement("span");
+            swatch.className = "vproc-swatch";
+            swatch.style.background = z.mode === "color" ? (z.color || "#000") : "repeating-linear-gradient(45deg, #ffd60a, #ffd60a 4px, #c99700 4px, #c99700 8px)";
+            item.appendChild(swatch);
+            var label = document.createElement("span");
+            label.className = "small flex-grow-1";
+            label.textContent = "#" + (i + 1) + " · " + (z.mode === "color" ? "цвет " + (z.color || "") : "размытие") +
+                " · " + Math.round(z.x * 100) + "%," + Math.round(z.y * 100) + "% (" + Math.round(z.w * 100) + "×" + Math.round(z.h * 100) + "%)";
+            item.appendChild(label);
+            var del = document.createElement("button");
+            del.type = "button";
+            del.className = "btn btn-sm btn-outline-danger py-0 px-2";
+            del.textContent = "✕";
+            del.addEventListener("click", function () {
+                zones.splice(i, 1);
+                renderZoneList();
+                drawOverlay();
+            });
+            item.appendChild(del);
+            zoneList.appendChild(item);
+        });
+        zoneCount.textContent = String(zones.length);
+        document.getElementById("zones-json").value = JSON.stringify(zones);
+    }
+
+    // --- Кроп: обновление инфо + перерисовка ---
+    var cropResult = document.getElementById("vproc-crop-result");
+    function updateCropInfo() {
+        var w = Math.max(16, probeW - cropVal("left") - cropVal("right"));
+        var h = Math.max(16, probeH - cropVal("top") - cropVal("bottom"));
+        cropResult.textContent = "Итоговый кадр: " + w + "×" + h + " px";
+        drawOverlay();
+    }
+    document.querySelectorAll("[data-crop]").forEach(function (el) {
+        el.addEventListener("input", updateCropInfo);
+    });
+
+    // --- Разрез: подсказка ---
+    var splitInput = document.getElementById("split-minutes");
+    var splitHint = document.getElementById("vproc-split-hint");
+    var splitHidden = document.getElementById("split-hidden");
+    function updateSplitHint() {
+        var mins = parseInt(splitInput.value || 0, 10) || 0;
+        splitHidden.value = String(mins);
+        if (mins > 0 && probeDur > 0) {
+            var parts = Math.ceil(probeDur / 60 / mins);
+            splitHint.textContent = "Видео ~" + Math.round(probeDur / 60) + " мин → " + parts + " часть(ей) по ≤" + mins + " мин.";
+        } else {
+            splitHint.textContent = "";
+        }
+    }
+    splitInput.addEventListener("input", updateSplitHint);
+    updateSplitHint();
+
+    // --- Синхронизация скрытых полей перед отправкой ---
+    document.getElementById("vproc-form").addEventListener("submit", function () {
+        document.getElementById("quality-hidden").value = document.getElementById("quality").value;
+        document.getElementById("crop-left-hidden").value = String(cropVal("left"));
+        document.getElementById("crop-right-hidden").value = String(cropVal("right"));
+        document.getElementById("crop-top-hidden").value = String(cropVal("top"));
+        document.getElementById("crop-bottom-hidden").value = String(cropVal("bottom"));
+        document.getElementById("zones-json").value = JSON.stringify(zones);
+    });
+
+    // --- Модалка «что с оригом» + запуск ---
+    var runBtn = document.getElementById("vproc-run-btn");
+    var modal = new bootstrap.Modal(document.getElementById("vproc-orig-modal"));
+    runBtn.addEventListener("click", function () {
+        if (zones.length === 0 && !hasCrop()) {
+            if (!confirm("Ни кропа, ни зон замазывания не задано. Продолжить (изменится только качество/разрез)?")) return;
+        }
+        modal.show();
+    });
+    function hasCrop() {
+        return cropVal("left") || cropVal("right") || cropVal("top") || cropVal("bottom");
+    }
+    document.querySelectorAll("#vproc-orig-modal [data-keep]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            var form = document.getElementById("vproc-form");
+            var keepHidden = document.createElement("input");
+            keepHidden.type = "hidden";
+            keepHidden.name = "keep_original";
+            keepHidden.value = btn.dataset.keep;
+            form.appendChild(keepHidden);
+            runBtn.disabled = true;
+            runBtn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Запуск…';
+            form.submit();
+        });
+    });
+
+    // --- Поллинг статуса (когда обработка идёт) ---
+    var running = {{ "true" if running or post.pstatus == "processing" else "false" }};
+    if (running) {
+        setInterval(function () {
+            fetch("/web/processing/" + postId + "/status").then(function (r) { return r.json(); }).then(function (s) {
+                if (s.status === "processed" || s.status === "failed") {
+                    location.reload();
+                }
+            }).catch(function () {});
+        }, 3000);
+    }
+
+    // --- Кнопка скачивания из ТГ (спиннер на время запроса) ---
+    var fetchForm = document.getElementById("vproc-fetch-form");
+    if (fetchForm) {
+        fetchForm.addEventListener("submit", function () {
+            var b = document.getElementById("vproc-fetch-btn");
+            b.disabled = true;
+            b.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Скачиваю…';
+        });
+    }
+
+    // Инициализация
+    colorWrap.style.visibility = "hidden";
+    renderZoneList();
+    updateCropInfo();
+})();
+</script>
+{% endblock %}

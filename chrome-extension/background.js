@@ -42,6 +42,8 @@ async function postQuickAdd(settings, payload) {
     // Scheduler отправит все посты с одинаковым media_group_id одним сообщением
     // через send_media_group (если у очереди включён group_albums=True).
     media_group_id: payload.mediaGroupId || null,
+    // v1.5.0: чекбокс «нужна обработка» (сервер применит только к видео).
+    needs_processing: !!payload.needsProcessing,
   };
   const resp = await fetch(`${settings.botUrl}/api/quick_add`, {
     method: "POST",
@@ -90,6 +92,8 @@ async function postQuickAddUpload(settings, payload) {
   fd.append("secret_token", settings.secretToken);
   // media_group_id — для объединения нескольких медиа одного поста в альбом.
   if (payload.mediaGroupId) fd.append("media_group_id", payload.mediaGroupId);
+  // v1.5.0: чекбокс «нужна обработка» (сервер применит только к видео).
+  if (payload.needsProcessing) fd.append("needs_processing", "1");
 
   const resp = await fetch(`${settings.botUrl}/api/quick_add_upload`, {
     method: "POST",

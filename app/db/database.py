@@ -120,6 +120,11 @@ async def _run_migrations(db: aiosqlite.Connection) -> None:
         ("posts", "last_error", "ALTER TABLE posts ADD COLUMN last_error TEXT"),
         # Фидбек (дубликаты без адресата): ссылка на «оригинал» визуального дубликата
         ("posts", "duplicate_of_id", "ALTER TABLE posts ADD COLUMN duplicate_of_id INTEGER"),
+        # v0.4.69: обработка видео (кроп/замазывание марок/сжатие/разрез)
+        ("posts", "needs_processing", "ALTER TABLE posts ADD COLUMN needs_processing INTEGER NOT NULL DEFAULT 0"),
+        ("posts", "processing_status", "ALTER TABLE posts ADD COLUMN processing_status TEXT"),
+        ("posts", "processing_config", "ALTER TABLE posts ADD COLUMN processing_config TEXT"),
+        ("posts", "processing_error", "ALTER TABLE posts ADD COLUMN processing_error TEXT"),
         ("queues", "group_albums", "ALTER TABLE queues ADD COLUMN group_albums INTEGER NOT NULL DEFAULT 0"),
         ("queues", "crop_video", "ALTER TABLE queues ADD COLUMN crop_video INTEGER NOT NULL DEFAULT 0"),
         ("queues", "signature_template", "ALTER TABLE queues ADD COLUMN signature_template TEXT"),

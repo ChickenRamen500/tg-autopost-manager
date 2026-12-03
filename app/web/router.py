@@ -119,6 +119,8 @@ async def _reload_scheduler_safe() -> None:
 @router.get("/")
 async def page_dashboard(request: Request, _user: str = Depends(verify_web_user)) -> Any:
     """Dashboard: статистика постов, очереди, worker, последние входящие."""
+    from app.repositories import app_settings as app_settings_repo
+
     counts = {s: await posts_repo.count_by_status(s) for s in POST_STATUSES}
     total_posts = await posts_repo.total_count()
 
@@ -156,6 +158,9 @@ async def page_dashboard(request: Request, _user: str = Depends(verify_web_user)
         "inbox": inbox,
         "worker_stats": worker_stats,
         "worker_running": worker_running,
+        # Настройки (v0.4.69): автоперезапуск контейнера + вопрос про видео в ЛС
+        "settings_restart_hours": await app_settings_repo.get("restart_interval_hours", "0"),
+        "settings_ask_video_dm": (await app_settings_repo.get("ask_video_processing_dm", "1")) != "0",
     }
     return templates.TemplateResponse(request, "pages/dashboard.html", ctx)
 
@@ -750,6 +755,10 @@ async def web_local_files_add(
     title = body.get("title") or None
     tags = body.get("tags") or []
     as_album = bool(body.get("as_album", False))
+    # v0.4.69: «нужна обработка видео» (чекбокс в панели добавления).
+    # По умолчанию ВКЛ: с диска видео уходит в раздел «Обработка видео»
+    # (кроп/замазывание марок), отправка блокируется до обработки.
+    needs_processing = bool(body.get("needs_processing", True))
 
     # media_group_id для альбома
     media_group_id = None
@@ -793,6 +802,8 @@ async def web_local_files_add(
                 tags=tags,
                 status="pending",
                 media_group_id=media_group_id,
+                needs_processing=(file_type == "video" and needs_processing),
+                processing_status=("pending" if (file_type == "video" and needs_processing) else None),
             )
             created_ids.append(post_id)
         except Exception as e:  # noqa: BLE001
@@ -1809,3 +1820,445 @@ async def action_delete_channel(
     # Удаление канала каскадно сносит очереди (FK ON DELETE CASCADE) —
     # возвращаемся на /channels (referere может быть на удалённой странице канала).
     return RedirectResponse(url="/channels", status_code=303)
+
+
+# ---------------------------------------------------------------------------
+# Обработка видео (v0.4.69): список, редактор (кроп/замазывание марок/сжатие/
+# разрез), скачивание из ТГ, запуск ffmpeg-задач, настройки приложения.
+# ---------------------------------------------------------------------------
+
+
+def _processing_badges(p: dict[str, Any]) -> dict[str, str]:
+    """Человекочитаемые подписи статуса обработки для UI."""
+    status = p.get("processing_status") or "pending"
+    labels = {
+        "awaiting_decision": ("Ждёт ответа в ТГ", "text-bg-secondary"),
+        "pending": ("Ждёт обработки", "text-bg-warning"),
+        "processing": ("Обрабатывается…", "text-bg-info"),
+        "processed": ("Обработано", "text-bg-success"),
+        "failed": ("Ошибка", "text-bg-danger"),
+        "skipped": ("Без обработки", "text-bg-secondary"),
+    }
+    label, badge = labels.get(status, (status, "text-bg-secondary"))
+    return {"pstatus": status, "pstatus_label": label, "pstatus_badge": badge}
+
+
+@router.get("/processing")
+async def page_processing(request: Request, _user: str = Depends(verify_web_user)) -> Any:
+    """Страница «Обработка видео»: все посты с needs_processing=1.
+
+    Разделы: ждут обработки (pending/awaiting/processing) и готовые/ошибки.
+    """
+    waiting = await posts_repo.list_processing_posts(
+        statuses=["pending", "awaiting_decision", "processing"]
+    )
+    done = await posts_repo.list_processing_posts(statuses=["processed", "failed", "skipped"])
+    for p in waiting + done:
+        p["preview"] = _preview_entry(p)
+        p.update(_processing_badges(p))
+        # Ссылки «похож на #N» не нужны здесь, но очередь/канал показываем
+        qid = p.get("queue_id")
+        p["queue_name"] = None
+        if qid:
+            q = await queues_repo.get_queue(qid)
+            p["queue_name"] = q["name"] if q else f"#{qid}"
+    counts = {
+        "waiting": len(waiting),
+        "processing_now": sum(1 for p in waiting if p["pstatus"] == "processing"),
+        "total": len(waiting) + len(done),
+    }
+    ctx = {
+        "request": request,
+        "active_page": "processing",
+        "waiting": waiting,
+        "done": done,
+        "counts": counts,
+    }
+    return templates.TemplateResponse(request, "pages/processing.html", ctx)
+
+
+async def _get_processing_post(post_id: int) -> dict[str, Any]:
+    """Пост для страницы обработки: должен существовать и быть видео на обработку."""
+    p = await posts_repo.get_post(post_id)
+    if p is None:
+        raise HTTPException(status_code=404, detail=f"Пост #{post_id} не найден")
+    if not p.get("needs_processing"):
+        raise HTTPException(status_code=400, detail=f"Пост #{post_id} не помечен «нужна обработка»")
+    p.update(_processing_badges(p))
+    return p
+
+
+@router.get("/processing/{post_id}")
+async def page_processing_editor(
+    post_id: int,
+    request: Request,
+    _user: str = Depends(verify_web_user),
+) -> Any:
+    """Редактор обработки одного видео: кроп (px), замазывание марок (зоны на
+    кадрах), качество, разрез, вопрос про оригинал."""
+    p = await _get_processing_post(post_id)
+    probe: dict[str, Any] = {}
+    frames: list[dict[str, Any]] = []
+    ffmpeg_ok = True
+    ffmpeg_err = ""
+    if p.get("file_path") and Path(str(p["file_path"])).is_file():
+        try:
+            from app.services.media import video_edit
+
+            probe = await video_edit.probe_video(str(p["file_path"]))
+        except Exception as e:  # noqa: BLE001
+            ffmpeg_ok = False
+            ffmpeg_err = str(e)
+    else:
+        ffmpeg_ok = False
+        ffmpeg_err = (
+            "Файла нет на диске — у постов из Telegram он скачивается кнопкой "
+            "«Скачать файл для обработки»."
+        )
+    if probe.get("duration"):
+        for i in range(4):
+            frames.append({"idx": i, "url": f"/web/processing/{post_id}/frame/{i}"})
+    # Текущий конфиг (после неудачной обработки — восстановим значения)
+    config: dict[str, Any] = {}
+    if p.get("processing_config"):
+        try:
+            import json as _json
+
+            config = _json.loads(p["processing_config"])
+        except (ValueError, TypeError):
+            config = {}
+    qid = p.get("queue_id")
+    qname = None
+    if qid:
+        q = await queues_repo.get_queue(qid)
+        qname = q["name"] if q else f"#{qid}"
+    ctx = {
+        "request": request,
+        "active_page": "processing",
+        "post": p,
+        "probe": probe,
+        "frames": frames,
+        "config": config,
+        "queue_name": qname,
+        "ffmpeg_ok": ffmpeg_ok,
+        "ffmpeg_err": ffmpeg_err,
+        "running": _processing_running(post_id),
+    }
+    return templates.TemplateResponse(request, "pages/processing_editor.html", ctx)
+
+
+def _processing_running(post_id: int) -> bool:
+    try:
+        from app.services.processing import is_running
+
+        return is_running(post_id)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+@router.get("/web/processing/{post_id}/status")
+async def web_processing_status(
+    post_id: int,
+    _user: str = Depends(verify_web_user),
+) -> Any:
+    """JSON статус обработки (поллинг из редактора каждые 3 сек)."""
+    p = await posts_repo.get_post(post_id)
+    if p is None:
+        raise HTTPException(status_code=404, detail="Пост не найден")
+    fp = p.get("file_path")
+    return {
+        "post_id": post_id,
+        "status": p.get("processing_status"),
+        "error": p.get("processing_error"),
+        "has_file": bool(fp and Path(str(fp)).is_file()),
+        "file_size": p.get("file_size"),
+        "running": _processing_running(post_id),
+    }
+
+
+@router.get("/web/processing/{post_id}/probe")
+async def web_processing_probe(
+    post_id: int,
+    _user: str = Depends(verify_web_user),
+) -> Any:
+    """JSON метаданные видео (для обновления редактора после скачивания файла)."""
+    p = await _get_processing_post(post_id)
+    if not p.get("file_path"):
+        raise HTTPException(status_code=404, detail="Файл ещё не скачан")
+    from app.services.media import video_edit
+
+    probe = await video_edit.probe_video(str(p["file_path"]))
+    return probe
+
+
+@router.get("/web/processing/{post_id}/file")
+async def web_processing_file(
+    post_id: int,
+    request: Request,
+    _user: str = Depends(verify_web_user),
+) -> Any:
+    """Видео поста для <video> в редакторе. Поддержка Range (перемотка без
+    полной загрузки: браузер запрашивает байты частями).
+
+    Путь берётся из БД (не от пользователя) — проверка allowed roots не нужна
+    (как в /web/posts/{id}/preview).
+    """
+    from fastapi.responses import StreamingResponse
+
+    p = await posts_repo.get_post(post_id)
+    if p is None:
+        raise HTTPException(status_code=404, detail="Пост не найден")
+    fp = p.get("file_path")
+    if not fp:
+        raise HTTPException(status_code=404, detail="Файл не скачан")
+    path = Path(str(fp))
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Файл отсутствует на диске")
+
+    size = path.stat().st_size
+    content_type = "video/mp4" if path.suffix.lower() != ".webm" else "video/webm"
+    range_header = request.headers.get("range")
+
+    if not range_header:
+        return FileResponse(str(path), media_type=content_type)
+
+    # Range: bytes=start-end (end может отсутствовать)
+    m = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+    if not m:
+        return FileResponse(str(path), media_type=content_type)
+    start_s, end_s = m.group(1), m.group(2)
+    start = int(start_s) if start_s else 0
+    end = int(end_s) if end_s else size - 1
+    end = min(end, size - 1)
+    if start > end or start >= size:
+        return StreamingResponse(
+            iter(()),
+            status_code=416,
+            headers={"Content-Range": f"bytes */{size}"},
+        )
+
+    # Синхронный генератор с offset: starlette итерирует его в threadpool
+    # (aiofiles в зависимостях нет и не нужен). Чанки по 1 МБ.
+    CHUNK = 1 << 20
+
+    def _read_chunks() -> Any:
+        remaining = end - start + 1
+        with open(path, "rb") as f:
+            f.seek(start)
+            while remaining > 0:
+                data = f.read(min(CHUNK, remaining))
+                if not data:
+                    break
+                remaining -= len(data)
+                yield data
+
+    return StreamingResponse(
+        _read_chunks(),
+        status_code=206,
+        media_type=content_type,
+        headers={
+            "Content-Range": f"bytes {start}-{end}/{size}",
+            "Accept-Ranges": "bytes",
+        },
+    )
+
+
+@router.get("/web/processing/{post_id}/frame/{idx}")
+async def web_processing_frame(
+    post_id: int,
+    idx: int,
+    _user: str = Depends(verify_web_user),
+) -> Any:
+    """Кадр видео (кэш в data/frames/<post_id>/frame_<idx>.jpg) для редактора зон."""
+    from fastapi.responses import FileResponse
+
+    p = await posts_repo.get_post(post_id)
+    if p is None:
+        raise HTTPException(status_code=404, detail="Пост не найден")
+    fp = p.get("file_path")
+    if not fp or not Path(str(fp)).is_file():
+        raise HTTPException(status_code=404, detail="Файл не скачан")
+    from app.config.settings import settings
+
+    cache_dir = Path(settings.data_dir) / "frames" / str(post_id)
+    frame = cache_dir / f"frame_{idx}.jpg"
+    if not frame.is_file():
+        # Генерируем все 4 сразу (кэш), затем отдаём запрошенный.
+        try:
+            from app.services.media import video_edit
+
+            await video_edit.extract_frames(str(fp), cache_dir)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"Не удалось извлечь кадры: {e}") from e
+    if not frame.is_file():
+        raise HTTPException(status_code=500, detail="Кадр не создан")
+    return FileResponse(str(frame), media_type="image/jpeg")
+
+
+@router.post("/web/processing/{post_id}/fetch")
+async def web_processing_fetch(
+    post_id: int,
+    request: Request,
+    _user: str = Depends(verify_web_user),
+) -> Any:
+    """Скачивает файл поста из Telegram в media_dir (для постов из ЛС,
+    у которых есть только tg_file_id). После — редирект назад в редактор."""
+    p = await posts_repo.get_post(post_id)
+    if p is None:
+        raise HTTPException(status_code=404, detail="Пост не найден")
+    if p.get("file_path") and Path(str(p["file_path"])).is_file():
+        return RedirectResponse(url=f"/processing/{post_id}", status_code=303)
+    try:
+        from app.services.processing import fetch_telegram_video
+
+        await fetch_telegram_video(post_id)
+        log.info("web: видео #%s скачано из ТГ для обработки (user=%s)", post_id, _user)
+    except Exception as e:  # noqa: BLE001
+        log.error("web: скачивание видео #%s из ТГ не удалось: %s", post_id, e)
+        raise HTTPException(status_code=502, detail=f"Скачивание из Telegram не удалось: {e}") from e
+    return RedirectResponse(url=f"/processing/{post_id}", status_code=303)
+
+
+@router.post("/web/processing/{post_id}/process")
+async def web_processing_process(
+    post_id: int,
+    request: Request,
+    crop_left: str = Form("0"),
+    crop_right: str = Form("0"),
+    crop_top: str = Form("0"),
+    crop_bottom: str = Form("0"),
+    zones: str = Form("[]"),
+    quality: str = Form("max"),
+    split_minutes: str = Form("0"),
+    keep_original: str = Form("1"),
+    _user: str = Depends(verify_web_user),
+) -> Any:
+    """Запускает ffmpeg-обработку фоном: кроп (px) + замазывание зон + качество
+    + разрез на части. keep_original=1 → оригинал остаётся на диске."""
+    from app.services.media.video_edit import normalize_config
+    from app.services.processing import is_running, start_processing_job
+
+    p = await _get_processing_post(post_id)
+    src = p.get("file_path")
+    if not src or not Path(str(src)).is_file():
+        raise HTTPException(status_code=400, detail="Файл не скачан — сначала «Скачать файл»")
+    if p.get("processing_status") == "processing" or is_running(post_id):
+        raise HTTPException(status_code=409, detail="Обработка уже идёт")
+
+    # Парсим зоны из JSON-строки
+    try:
+        import json as _json
+
+        zones_list = _json.loads(zones) if zones else []
+        if not isinstance(zones_list, list):
+            zones_list = []
+    except ValueError:
+        zones_list = []
+
+    config = normalize_config(
+        {
+            "crop": {
+                "left": crop_left,
+                "right": crop_right,
+                "top": crop_top,
+                "bottom": crop_bottom,
+            },
+            "zones": zones_list,
+            "quality": quality,
+            "split_minutes": split_minutes,
+            "keep_original": keep_original in ("1", "on", "true", "True"),
+        }
+    )
+    import json as _json
+
+    await posts_repo.set_processing_config(post_id, _json.dumps(config, ensure_ascii=False))
+    started = start_processing_job(post_id, config, keep_original=config["keep_original"])
+    if not started:
+        raise HTTPException(status_code=409, detail="Обработка уже идёт")
+    log.info(
+        "web: запущена обработка #%s (crop=%s zones=%d quality=%s split=%s мин keep_orig=%s, user=%s)",
+        post_id, config["crop"], len(config["zones"]), config["quality"],
+        config["split_minutes"], config["keep_original"], _user,
+    )
+    return RedirectResponse(url=f"/processing/{post_id}", status_code=303)
+
+
+@router.post("/web/processing/{post_id}/skip")
+async def web_processing_skip(
+    post_id: int,
+    request: Request,
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """«Отправить без обработки»: снимаем блокировку отправки."""
+    p = await _get_processing_post(post_id)
+    if p.get("processing_status") == "processing" or _processing_running(post_id):
+        raise HTTPException(status_code=409, detail="Обработка идёт — дождитесь завершения")
+    await posts_repo.set_processing_flags(
+        post_id, needs_processing=False, processing_status="skipped"
+    )
+    log.info("web: видео #%s отправится без обработки (user=%s)", post_id, _user)
+    return _redirect_back(request)
+
+
+@router.post("/web/processing/{post_id}/retry")
+async def web_processing_retry(
+    post_id: int,
+    request: Request,
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """После failed/processed: вернуть в очередь обработки (с прежним конфигом)."""
+    p = await _get_processing_post(post_id)
+    if p.get("processing_status") == "processing" or _processing_running(post_id):
+        raise HTTPException(status_code=409, detail="Обработка уже идёт")
+    await posts_repo.set_processing_flags(
+        post_id, needs_processing=True, processing_status="pending"
+    )
+    log.info("web: видео #%s снова в очереди обработки (user=%s)", post_id, _user)
+    return _redirect_back(request)
+
+
+@router.post("/web/processing/{post_id}/unmark")
+async def web_processing_unmark(
+    post_id: int,
+    request: Request,
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """Полностью снять флаг «нужна обработка» (скрыть со страницы обработки)."""
+    p = await _get_processing_post(post_id)
+    if p.get("processing_status") == "processing" or _processing_running(post_id):
+        raise HTTPException(status_code=409, detail="Обработка идёт — дождитесь завершения")
+    await posts_repo.set_processing_flags(
+        post_id, needs_processing=False, processing_status="skipped"
+    )
+    log.info("web: флаг обработки снят с поста #%s (user=%s)", post_id, _user)
+    return RedirectResponse(url="/processing", status_code=303)
+
+
+# ---------------------------------------------------------------------------
+# Настройки приложения (v0.4.69): автоперезапуск контейнера, вопрос про
+# обработку видео в ЛС. app_settings key-value.
+# ---------------------------------------------------------------------------
+
+
+@router.post("/web/settings/save")
+async def web_settings_save(
+    request: Request,
+    restart_interval_hours: str = Form("0"),
+    ask_video_processing_dm: str | None = Form(None),
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    from app.repositories import app_settings as app_settings_repo
+
+    try:
+        hours = max(0, min(int(float(str(restart_interval_hours).strip() or "0")), 168))
+    except (ValueError, TypeError):
+        hours = 0
+    await app_settings_repo.set("restart_interval_hours", str(hours))
+    await app_settings_repo.set(
+        "ask_video_processing_dm", "1" if _checkbox(ask_video_processing_dm) else "0"
+    )
+    log.info(
+        "web: настройки сохранены: restart_interval_hours=%s ask_video_processing_dm=%s (user=%s)",
+        hours, _checkbox(ask_video_processing_dm), _user,
+    )
+    return _redirect_back(request)

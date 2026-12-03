@@ -82,6 +82,20 @@ CREATE TABLE IF NOT EXISTS posts (
     -- pHash-проверке (worker / quick_add_upload): UI показывает «похож на #N»
     -- со ссылкой на этот пост — иначе непонятно, дубликат ЧЕГО найден.
     duplicate_of_id    INTEGER,
+    -- =====================================================================
+    -- Обработка видео (v0.4.69 — кроп/замазывание марок/сжатие/разрез):
+    -- needs_processing=1 → видео НЕ отправляется scheduler'ом, пока
+    -- processing_status не станет 'processed' или 'skipped' (см. get_next_pending).
+    -- processing_status: NULL | awaiting_decision (ЛС: ждём ответа пользователя)
+    --   | pending (ждёт обработки на странице «Обработка видео»)
+    --   | processing (ffmpeg работает) | processed (готово) | failed | skipped.
+    -- processing_config — JSON конфиг: crop (px), zones (норм. координаты),
+    --   quality (max/medium/small), split_minutes, keep_original.
+    -- processing_error — хвост stderr последней неудачной обработки.
+    needs_processing   INTEGER NOT NULL DEFAULT 0,
+    processing_status  TEXT,
+    processing_config  TEXT,
+    processing_error   TEXT,
     -- ID группы альбома (ТЗ §2.1.1): посты с одинаковым media_group_id — один альбом
     media_group_id     TEXT,
     scheduled_time     DATETIME,

@@ -8,10 +8,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
 
 from app.db import get_db
+
+log = logging.getLogger("repos.posts")
 
 
 def _tags_to_json(tags: list[str] | None) -> str | None:
@@ -52,6 +55,8 @@ async def create_post(
     tags: list[str] | None = None,
     status: str = "pending",
     was_processed: bool = False,
+    needs_processing: bool = False,
+    processing_status: str | None = None,
     media_group_id: str | None = None,
     scheduled_time: str | None = None,
     on_conflict_file_unique_do_nothing: bool = False,
@@ -81,8 +86,9 @@ async def create_post(
         INSERT INTO posts (
             queue_id, source_type, source_id, source_url, source_channel,
             file_path, file_type, tg_file_id, file_unique_id, file_size, mime_type,
-            was_processed, original_caption, processed_caption, tags, status, scheduled_time, media_group_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            was_processed, needs_processing, processing_status,
+            original_caption, processed_caption, tags, status, scheduled_time, media_group_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
     if on_conflict_file_unique_do_nothing:
         # Conflict target: UNIQUE index idx_posts_file_unique_unique.
@@ -107,6 +113,8 @@ async def create_post(
                 file_size,
                 mime_type,
                 1 if was_processed else 0,
+                1 if needs_processing else 0,
+                processing_status,
                 original_caption,
                 processed_caption,
                 _tags_to_json(tags),
@@ -135,6 +143,8 @@ async def create_post(
             file_size,
             mime_type,
             1 if was_processed else 0,
+            1 if needs_processing else 0,
+            processing_status,
             original_caption,
             processed_caption,
             _tags_to_json(tags),
@@ -315,6 +325,29 @@ async def count_album_unready(queue_id: int, media_group_id: str) -> int:
     return int(row["c"]) if row else 0
 
 
+async def count_album_unprocessed(queue_id: int, media_group_id: str) -> int:
+    """Количество постов альбома — видео, требующих обработки (v0.4.69).
+
+    Аналогично C3 (count_album_unready): если в альбоме есть видео с
+    needs_processing=1 и не processed/skipped — альбом пропускается на тике,
+    иначе уйдёт без необработанного видео (split), а то дошло бы отдельно.
+    """
+    db = get_db()
+    cur = await db.execute(
+        """
+        SELECT COUNT(*) AS c FROM posts
+        WHERE queue_id = ? AND media_group_id = ?
+          AND needs_processing = 1
+          AND (processing_status IS NULL
+               OR processing_status NOT IN ('processed', 'skipped'))
+        """,
+        (queue_id, media_group_id),
+    )
+    row = await cur.fetchone()
+    await cur.close()
+    return int(row["c"]) if row else 0
+
+
 async def get_post(post_id: int) -> dict[str, Any] | None:
     db = get_db()
     cur = await db.execute("SELECT * FROM posts WHERE id = ?", (post_id,))
@@ -351,6 +384,12 @@ async def get_next_pending(queue_id: int, *, shuffle: bool = False) -> dict[str,
         SELECT * FROM posts
         WHERE queue_id = ? AND status = 'pending'
           AND (scheduled_time IS NULL OR scheduled_time <= datetime('now'))
+          -- v0.4.69: видео с флагом «нужна обработка» НЕ отдаётся, пока ffmpeg
+          -- не отработал (processing_status='processed') или пользователь явно
+          -- отказался ('skipped'). Иначе в канал уйдёт необработанное видео.
+          AND NOT (needs_processing = 1
+                   AND (processing_status IS NULL
+                        OR processing_status NOT IN ('processed', 'skipped')))
         {order}
         LIMIT 1
         """,
@@ -626,6 +665,12 @@ async def assign_queue(post_id: int, queue_id: int | None) -> bool:
     await db.commit()
     changed = cur.rowcount > 0
     await cur.close()
+    if changed and queue_id is not None:
+        # v0.4.69: политика очереди crop_video — видео уходит в «Обработку видео»
+        try:
+            await apply_queue_video_policy(post_id)
+        except Exception as e:  # noqa: BLE001 — политика не должна ломать назначение
+            log.warning("apply_queue_video_policy(#%s): %s", post_id, e)
     return changed
 
 
@@ -812,3 +857,241 @@ async def bulk_increment_attempt(post_ids: list[int]) -> None:
         )
         await cur.close()
     await db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Обработка видео (v0.4.69): кроп/замазывание марок/сжатие/разрез.
+# Посты с needs_processing=1 видны на странице «Обработка видео» и не
+# отправляются scheduler'ом, пока processing_status не 'processed'/'skipped'.
+# ---------------------------------------------------------------------------
+
+# Валидные значения processing_status
+PROCESSING_STATUSES = (
+    "awaiting_decision",  # ЛС: ждём ответа пользователя (Да/Нет в чате)
+    "pending",            # ждёт обработки на странице «Обработка видео»
+    "processing",         # ffmpeg работает прямо сейчас
+    "processed",          # готово — можно отправлять
+    "failed",             # ffmpeg упал (processing_error содержит stderr)
+    "skipped",            # пользователь отказался от обработки
+)
+
+
+async def set_processing_flags(
+    post_id: int,
+    *,
+    needs_processing: bool | None = None,
+    processing_status: str | None = None,
+    processing_error: str | None = None,
+) -> None:
+    """Обновляет флаги обработки поста (partial UPDATE — NULL не перезаписывает).
+
+    processing_error: None = не трогать; пустая строка '' = очистить.
+    """
+    if processing_status is not None and processing_status not in PROCESSING_STATUSES:
+        raise ValueError(f"Недопустимый processing_status: {processing_status!r}")
+    sets: list[str] = []
+    params: list[Any] = []
+    if needs_processing is not None:
+        sets.append("needs_processing = ?")
+        params.append(1 if needs_processing else 0)
+    if processing_status is not None:
+        sets.append("processing_status = ?")
+        params.append(processing_status)
+    if processing_error is not None:
+        sets.append("processing_error = ?")
+        params.append(processing_error or None)
+    if not sets:
+        return
+    db = get_db()
+    cur = await db.execute(f"UPDATE posts SET {', '.join(sets)} WHERE id = ?", (*params, post_id))
+    await db.commit()
+    await cur.close()
+
+
+async def set_processing_config(post_id: int, config_json: str) -> None:
+    """Сохраняет JSON-конфиг обработки (кроп/зоны/качество/разрез)."""
+    db = get_db()
+    cur = await db.execute(
+        "UPDATE posts SET processing_config = ? WHERE id = ?", (config_json, post_id)
+    )
+    await db.commit()
+    await cur.close()
+
+
+async def mark_processing_started(post_id: int) -> None:
+    """Переводит пост в состояние 'processing' (ffmpeg запущен) и очищает ошибку."""
+    db = get_db()
+    cur = await db.execute(
+        "UPDATE posts SET processing_status = 'processing', processing_error = NULL WHERE id = ?",
+        (post_id,),
+    )
+    await db.commit()
+    await cur.close()
+
+
+async def mark_processing_failed(post_id: int, error_tail: str) -> None:
+    """Помечает обработку как failed с хвостом stderr для показа в UI."""
+    db = get_db()
+    cur = await db.execute(
+        "UPDATE posts SET processing_status = 'failed', processing_error = ? WHERE id = ?",
+        (error_tail[-2000:], post_id),
+    )
+    await db.commit()
+    await cur.close()
+
+
+async def mark_processed(
+    post_id: int,
+    *,
+    file_path: str | None = None,
+    file_size: int | None = None,
+) -> None:
+    """Успешная обработка: was_processed=1 (отправка с диска, не по file_id) + processed.
+
+    file_path/file_size — обновляются, если обработка создала НОВЫЙ файл
+    (кроп/сжатие/разрез меняют файл; пропускает запись если None).
+    """
+    db = get_db()
+    if file_path is not None:
+        cur = await db.execute(
+            """
+            UPDATE posts SET file_path = ?, file_size = COALESCE(?, file_size),
+                   was_processed = 1, processing_status = 'processed', processing_error = NULL
+            WHERE id = ?
+            """,
+            (file_path, file_size, post_id),
+        )
+    else:
+        cur = await db.execute(
+            """
+            UPDATE posts SET was_processed = 1, processing_status = 'processed', processing_error = NULL
+            WHERE id = ?
+            """,
+            (post_id,),
+        )
+    await db.commit()
+    await cur.close()
+
+
+async def list_processing_posts(statuses: list[str] | None = None, limit: int = 200) -> list[dict[str, Any]]:
+    """Все посты с needs_processing=1 (для страницы «Обработка видео»).
+
+    statuses=None → все; иначе фильтр по processing_status.
+    """
+    db = get_db()
+    if statuses:
+        placeholders = ",".join("?" * len(statuses))
+        sql = (
+            f"SELECT * FROM posts WHERE needs_processing = 1 "
+            f"AND processing_status IN ({placeholders}) "
+            f"ORDER BY created_at DESC LIMIT ?"
+        )
+        cur = await db.execute(sql, (*statuses, limit))
+    else:
+        cur = await db.execute(
+            "SELECT * FROM posts WHERE needs_processing = 1 ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        )
+    rows = await cur.fetchall()
+    await cur.close()
+    return [_row_to_post(r) for r in rows]
+
+
+async def count_processing(status: str | None = None) -> int:
+    """Количество постов в очереди на обработку (для дашборда/бейджа)."""
+    db = get_db()
+    if status:
+        cur = await db.execute(
+            "SELECT COUNT(*) AS c FROM posts WHERE needs_processing = 1 AND processing_status = ?",
+            (status,),
+        )
+    else:
+        # «Ждут обработки» = pending + awaiting_decision + processing
+        cur = await db.execute(
+            "SELECT COUNT(*) AS c FROM posts WHERE needs_processing = 1 "
+            "AND processing_status IN ('pending', 'awaiting_decision', 'processing')"
+        )
+    row = await cur.fetchone()
+    await cur.close()
+    return int(row["c"]) if row else 0
+
+
+async def list_stale_awaiting(minutes: int) -> list[dict[str, Any]]:
+    """Посты processing_status='awaiting_decision' старше N минут.
+
+    Scheduler-джоб автоответа: пользователь не ответил на вопрос «нужна
+    обработка?» в ЛС — по умолчанию видео уходит как есть (выкл).
+    """
+    db = get_db()
+    cur = await db.execute(
+        """
+        SELECT * FROM posts
+        WHERE processing_status = 'awaiting_decision'
+          AND created_at <= datetime('now', ?)
+        """,
+        (f"-{int(minutes)} minutes",),
+    )
+    rows = await cur.fetchall()
+    await cur.close()
+    return [_row_to_post(r) for r in rows]
+
+
+async def reset_stale_processing_on_startup() -> int:
+    """Сброс зависших 'processing' → 'pending' при старте приложения.
+
+    Контейнер мог быть перезапущен (авто-перезапуск/деплой) во время работы
+    ffmpeg — процесс убит, но статус остался 'processing'. При старте
+    возвращаем такие посты в 'pending', чтобы их можно было обработать заново.
+    Возвращает количество сброшенных.
+    """
+    db = get_db()
+    cur = await db.execute(
+        "UPDATE posts SET processing_status = 'pending' WHERE processing_status = 'processing'"
+    )
+    await db.commit()
+    changed = cur.rowcount
+    await cur.close()
+    if changed:
+        log.info("Обработка видео: сброшено зависших 'processing' → 'pending': %d", changed)
+    return changed
+
+
+async def apply_queue_video_policy(post_id: int) -> bool:
+    """Применяет правило очереди crop_video к посту (v0.4.69).
+
+    Если очередь поста имеет crop_video=1 и пост — видео без обработки
+    (needs_processing=0, was_processed=0) → помечаем needs_processing=1,
+    processing_status='pending' (уйдёт в раздел «Обработка видео», отправка
+    заблокирована до обработки). Возвращает True если флаг установлен.
+
+    Центральная точка политики «с каналов — при создании правила (очереди)
+    указывать, нужен ли кроп». Вызывается из assign_queue, quick_add,
+    worker (после скачивания), media handler.
+    """
+    db = get_db()
+    cur = await db.execute(
+        """
+        SELECT p.file_type, p.needs_processing, p.was_processed, q.crop_video
+        FROM posts p LEFT JOIN queues q ON q.id = p.queue_id
+        WHERE p.id = ?
+        """,
+        (post_id,),
+    )
+    row = await cur.fetchone()
+    await cur.close()
+    if row is None:
+        return False
+    if not row["crop_video"]:
+        return False
+    if row["file_type"] != "video":
+        return False
+    if row["needs_processing"] or row["was_processed"]:
+        return False
+    await set_processing_flags(
+        post_id, needs_processing=True, processing_status="pending"
+    )
+    log.info(
+        "Обработка видео: пост #%s попал в очередь с crop_video=1 → needs_processing=1",
+        post_id,
+    )
+    return True

@@ -122,6 +122,13 @@ async def lifespan(_app: FastAPI):
     # 1. БД (ТЗ §5)
     await init_db()
 
+    # 1б. Сброс зависших задач обработки видео (v0.4.69): контейнер мог быть
+    # перезапущен (авто-рестарт/деплой) во время работы ffmpeg — статус остался
+    # 'processing' при убитом процессе. Возвращаем в 'pending'.
+    from app.repositories import posts as posts_repo_startup
+
+    await posts_repo_startup.reset_stale_processing_on_startup()
+
     # 2. Первичный admin (ТЗ §2.6)
     if settings.admin_tg_id:
         await bootstrap_admin(settings.admin_tg_id, None)
@@ -285,7 +292,7 @@ async def lifespan(_app: FastAPI):
         log.info("Приложение остановлено")
 
 
-app = FastAPI(title="TG Media Queue Bot", version="0.4.63-phase4", lifespan=lifespan)
+app = FastAPI(title="TG Media Queue Bot", version="0.4.69-phase4", lifespan=lifespan)
 
 # CORS для Chrome-расширения (Task 4): расширение делает fetch к bot_url с разных
 # хостов (x.com, gelbooru, ...) — без CORS-заголовков браузер блокирует запрос.

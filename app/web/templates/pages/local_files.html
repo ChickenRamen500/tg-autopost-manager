@@ -105,6 +105,12 @@
                 <input class="form-check-input" type="checkbox" id="as-album">
                 <label class="form-check-label small" for="as-album">Как альбом</label>
             </div>
+            <div class="form-check form-switch">
+                <input class="form-check-input" type="checkbox" id="needs-processing" checked>
+                <label class="form-check-label small" for="needs-processing" title="Видео уйдёт в раздел «Обработка видео»: кроп/замазывание марок. Без обработки не отправится.">
+                    Нужна обработка видео
+                </label>
+            </div>
             <button type="button" class="btn btn-sm btn-primary" id="add-to-queue-btn" disabled>
                 <i class="bi bi-send"></i> Добавить
             </button>
@@ -534,7 +540,7 @@
             const r = await fetch("/web/local_files/add", {
                 method: "POST",
                 headers: {"Content-Type":"application/json"},
-                body: JSON.stringify({files, root: currentRoot, queue_id: qId ? parseInt(qId) : null, as_album: album})
+                body: JSON.stringify({files, root: currentRoot, queue_id: qId ? parseInt(qId) : null, as_album: album, needs_processing: document.getElementById("needs-processing").checked})
             });
             const d = await r.json();
             if (d.success) {

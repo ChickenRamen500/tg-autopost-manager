@@ -945,11 +945,18 @@
 
     if (mediaList.length === 1) {
       // Single-media → send immediately.
+      // v1.5.0: исключение — одиночное ВИДЕО открывает пикер с чекбоксом
+      // «нужна обработка» (по умолчанию ВЫКЛ): иначе для видео из поста с
+      // одним медиа негде включить обработку (кроп/замазывание марок).
       btn.addEventListener("click", (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
         if (btn._tgqHoldTriggered && btn._tgqHoldTriggered()) return; // long-press уже открыл попап
-        sendSingle(mediaList[0], btn, articleEl, permalink);
+        if (mediaList[0] && mediaList[0].kind === "video") {
+          openSelectionPicker(mediaList, articleEl, btn, permalink);
+        } else {
+          sendSingle(mediaList[0], btn, articleEl, permalink);
+        }
       });
     } else if (mediaList.length > 1) {
       // Multi-media → open selection picker with checkboxes.
@@ -1163,6 +1170,25 @@
     toolbar.appendChild(deselectAll);
     overlay.appendChild(toolbar);
 
+    // v1.5.0: чекбокс «нужна обработка» (по умолчанию ВЫКЛ — из расширения
+    // видео не кропаем). Для видео-медиа: пост уйдёт в раздел «Обработка
+    // видео» на вебе (кроп/замазывание марок/сжатие/разрез), отправка
+    // заблокируется до обработки. Для фото флаг игнорируется сервером.
+    const procRow = document.createElement("div");
+    procRow.className = "tgq-picker-toolbar";
+    const procLabel = document.createElement("label");
+    procLabel.className = "tgq-picker-proc-label";
+    const procCb = document.createElement("input");
+    procCb.type = "checkbox";
+    procCb.checked = false;
+    procCb.className = "tgq-picker-checkbox";
+    procLabel.appendChild(procCb);
+    const procText = document.createElement("span");
+    procText.textContent = " 🎬 Нужна обработка (кроп/замазывание марок — в вебе)";
+    procLabel.appendChild(procText);
+    procRow.appendChild(procLabel);
+    overlay.appendChild(procRow);
+
     const closeBtn = document.createElement("button");
     closeBtn.className = "tgq-pick-close";
     closeBtn.type = "button";
@@ -1372,6 +1398,8 @@
           // Бэкенд сохранит его; если у очереди group_albums=True, scheduler
           // отправит все посты с этим ID одним сообщением (send_media_group).
           mediaGroupId: useMgid,
+          // v1.5.0: чекбокс «нужна обработка» (сервер применит к видео-медиа).
+          needsProcessing: procCb.checked,
         };
         try {
           let resp;

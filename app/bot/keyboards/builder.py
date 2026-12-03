@@ -581,3 +581,17 @@ def gelbooru_blacklist_list(tags: list[str]) -> InlineKeyboardMarkup:
     kb.button(text="🔙 Назад", callback_data="gb:menu")
     kb.adjust(1)
     return kb.as_markup()
+
+
+def ask_video_processing(post_id: int) -> InlineKeyboardMarkup:
+    """Вопрос «нужна обработка видео?» для постов из ЛС (v0.4.69).
+
+    Да → пост уходит в раздел «Обработка видео» (кроп/замазывание марок),
+    отправка заблокирована до обработки. Нет → видео уйдёт в очередь как есть.
+    Без ответа 30 минут → авто-«Нет» (sweep_stale_video_awaiting).
+    """
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🎬 Да, на обработку (кроп/замаз)", callback_data=f"vproc:yes:{post_id}")
+    kb.button(text="➡️ Нет, отправить как есть", callback_data=f"vproc:no:{post_id}")
+    kb.adjust(1)
+    return kb.as_markup()

@@ -56,6 +56,10 @@ services:
       context: .
       dockerfile: docker/Dockerfile
     restart: always
+    # v0.4.69: аккуратная остановка при автоперезапуске (restart.trigger) и
+    # деплоях: 90 сек на graceful shutdown (uvicorn завершает in-flight запросы,
+    # scheduler останавливает джобы, aiogram закрывает сессию) до SIGKILL.
+    stop_grace_period: 90s
     depends_on:
       local-bot-api:
         condition: service_healthy

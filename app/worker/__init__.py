@@ -416,6 +416,22 @@ class Worker:
             mime_type=result["mime_type"],
         )
 
+        # v0.4.69: чекбокс «нужна обработка» из расширения — применяется после
+        # скачивания, когда file_type известен точно. Только видео; пост уходит
+        # в раздел «Обработка видео» (отправка блокируется до обработки).
+        if result["file_type"] == "video" and payload.get("needs_processing"):
+            fresh = await posts_repo.get_post(post_id)
+            if fresh and not fresh.get("needs_processing") and not fresh.get("was_processed"):
+                await posts_repo.set_processing_flags(
+                    post_id, needs_processing=True, processing_status="pending"
+                )
+                log.info("Worker: пост #%s — видео помечено «нужна обработка» (из расширения)", post_id)
+        # Политика очереди (crop_video) — если пост уже привязан к очереди.
+        try:
+            await posts_repo.apply_queue_video_policy(post_id)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Worker: apply_queue_video_policy(#%s): %s", post_id, e)
+
         # pHash-дедупликация (ТЗ §2.4.3, Фаза 3 этап 2):
         # После скачивания вычисляем pHash (только для изображений), сохраняем в БД,
         # ищем визуальные дубликаты. Если найден → possible_duplicate (не pending),

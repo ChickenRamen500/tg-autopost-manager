@@ -187,5 +187,49 @@
             </div>
         </div>
     </div>
+
+    {# Настройки приложения (v0.4.69): автоперезапуск контейнера + вопрос про обработку видео в ЛС #}
+    <div class="row mt-4">
+        <div class="col-lg-6">
+            <div class="card">
+                <div class="card-header"><i class="bi bi-gear"></i> Настройки</div>
+                <div class="card-body">
+                    <form method="post" action="/web/settings/save">
+                        <div class="mb-3">
+                            <label class="form-label" for="restart-hours">
+                                Автоперезапуск контейнера каждые N часов
+                            </label>
+                            <div class="input-group" style="max-width: 260px;">
+                                <input type="number" min="0" max="168" class="form-control" id="restart-hours"
+                                       name="restart_interval_hours" value="{{ settings_restart_hours }}">
+                                <span class="input-group-text">ч</span>
+                            </div>
+                            <div class="form-text">
+                                0 = выключено. Контейнер останавливается аккуратно (SIGTERM,
+                                завершение текущих отправок) и запускается заново — помогает
+                                при утечках памяти/зависаниях. Изменение применяется в течение
+                                5 минут (период проверки).
+                            </div>
+                        </div>
+                        <div class="form-check form-switch mb-3">
+                            <input class="form-check-input" type="checkbox" id="ask-video-dm"
+                                   name="ask_video_processing_dm"
+                                   {% if settings_ask_video_dm %}checked{% endif %}>
+                            <label class="form-check-label" for="ask-video-dm">
+                                Спрашивать «нужна обработка?» для видео из лички
+                            </label>
+                            <div class="form-text">
+                                Выкл → видео из ЛС уходит как есть без вопроса.
+                                Если включено и вы не ответили 30 минут — видео уйдёт как есть.
+                            </div>
+                        </div>
+                        <button type="submit" class="btn btn-primary btn-sm">
+                            <i class="bi bi-save"></i> Сохранить
+                        </button>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
 </div>
 {% endblock %}
