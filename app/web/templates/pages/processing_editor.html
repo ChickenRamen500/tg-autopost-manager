@@ -197,7 +197,9 @@
         </div>
     </div>
 </div>
+{% endblock %}
 
+{% block extra_scripts %}
 <script>
 (function () {
     "use strict";
@@ -410,39 +412,54 @@
     updateSplitHint();
 
     // --- Синхронизация скрытых полей перед отправкой ---
-    document.getElementById("vproc-form").addEventListener("submit", function () {
+    function syncHiddenFields() {
         document.getElementById("quality-hidden").value = document.getElementById("quality").value;
         document.getElementById("crop-left-hidden").value = String(cropVal("left"));
         document.getElementById("crop-right-hidden").value = String(cropVal("right"));
         document.getElementById("crop-top-hidden").value = String(cropVal("top"));
         document.getElementById("crop-bottom-hidden").value = String(cropVal("bottom"));
         document.getElementById("zones-json").value = JSON.stringify(zones);
-    });
+    }
+    document.getElementById("vproc-form").addEventListener("submit", syncHiddenFields);
 
     // --- Модалка «что с оригом» + запуск ---
     var runBtn = document.getElementById("vproc-run-btn");
-    var modal = new bootstrap.Modal(document.getElementById("vproc-orig-modal"));
+    var modal = null;
+    function ensureModal() {
+        if (modal) return modal;
+        if (typeof bootstrap === "undefined") return null; // CDN не загрузился → fallback confirm()
+        modal = new bootstrap.Modal(document.getElementById("vproc-orig-modal"));
+        return modal;
+    }
     runBtn.addEventListener("click", function () {
         if (zones.length === 0 && !hasCrop()) {
             if (!confirm("Ни кропа, ни зон замазывания не задано. Продолжить (изменится только качество/разрез)?")) return;
         }
-        modal.show();
+        var m = ensureModal();
+        if (m) { m.show(); return; }
+        // Fallback без bootstrap: вопрос через confirm (OK — оставить, Отмена — удалить)
+        var keep = confirm("Что сделать с оригиналом после обработки?\n\nOK — оставить на диске\nОтмена — удалить с диска");
+        submitRun(keep ? "1" : "0");
     });
     function hasCrop() {
         return cropVal("left") || cropVal("right") || cropVal("top") || cropVal("bottom");
     }
+    function submitRun(keepVal) {
+        var form = document.getElementById("vproc-form");
+        syncHiddenFields();
+        var keepHidden = document.createElement("input");
+        keepHidden.type = "hidden";
+        keepHidden.name = "keep_original";
+        keepHidden.value = keepVal;
+        form.appendChild(keepHidden);
+        runBtn.disabled = true;
+        runBtn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Запуск…';
+        // requestSubmit (в отличие от submit()) вызывает submit-event, где
+        // синхронизируются скрытые поля; fallback — ручная отправка.
+        if (form.requestSubmit) { form.requestSubmit(); } else { form.submit(); }
+    }
     document.querySelectorAll("#vproc-orig-modal [data-keep]").forEach(function (btn) {
-        btn.addEventListener("click", function () {
-            var form = document.getElementById("vproc-form");
-            var keepHidden = document.createElement("input");
-            keepHidden.type = "hidden";
-            keepHidden.name = "keep_original";
-            keepHidden.value = btn.dataset.keep;
-            form.appendChild(keepHidden);
-            runBtn.disabled = true;
-            runBtn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Запуск…';
-            form.submit();
-        });
+        btn.addEventListener("click", function () { submitRun(btn.dataset.keep); });
     });
 
     // --- Поллинг статуса (когда обработка идёт) ---

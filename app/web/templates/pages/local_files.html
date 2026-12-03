@@ -360,7 +360,15 @@
             img.onerror = () => { thumb.innerHTML = '<i class="bi bi-file-earmark fs-1 text-muted"></i>'; };
             thumb.appendChild(img);
         } else if (f.file_type === "video") {
-            thumb.innerHTML = '<i class="bi bi-play-circle fs-1 text-primary"></i>';
+            // Реальная миниатюра: <video preload=metadata> показывает первый кадр,
+            // не скачивая весь файл (FileResponse поддерживает Range → 206).
+            // #t=0.5 — принудительный seek к 0.5с, чтобы кадр гарантированно отрисовался.
+            const v = document.createElement("video");
+            v.src = `/web/local_files/preview?path=${encodeURIComponent(f.relative_path)}&root=${currentRoot}#t=0.5`;
+            v.muted = true; v.preload = "metadata"; v.playsInline = true;
+            v.style.cssText = "max-width:100%;max-height:120px;object-fit:contain;background:#222;";
+            v.onerror = () => { thumb.innerHTML = '<i class="bi bi-play-circle fs-1 text-primary"></i>'; };
+            thumb.appendChild(v);
         } else { thumb.innerHTML = '<i class="bi bi-file-earmark fs-1 text-muted"></i>'; }
         card.appendChild(thumb);
 

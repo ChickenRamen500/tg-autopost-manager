@@ -145,13 +145,101 @@ async def _apply_results(
 # Скачивание видео из Telegram (посты из ЛС хранят только tg_file_id)
 # ---------------------------------------------------------------------------
 
+def _mask_secret(text: str) -> str:
+    """Маскирует токен бота в URL/путях, попадающих в логи."""
+    token = settings.bot_token
+    return text.replace(token, "bot***") if token else text
+
+
+def _download_url_variants(file_path: str) -> list[str]:
+    """Все правдоподобные HTTP-URL для скачивания файла с local-bot-api.
+
+    getFile при --local возвращает file_path в РАЗНЫХ форматах в зависимости
+    от версии сервера:
+      - абсолютный: /var/lib/telegram-bot-api/<tokendir>/videos/file_N.mp4
+      - относительный: videos/file_N.mp4
+      - редкие сборки: <tokendir>/videos/file_N.mp4 (без /var/lib/...)
+    Рабочий URL: {api}/file/bot{token}/{path БЕЗ директории токена}.
+    Сервер отдаёт 404 на неверные варианты — пробуем все по очереди.
+    """
+    token = settings.bot_token
+    rel = file_path.lstrip("/")
+    had_abs_prefix = False
+    for prefix in ("/var/lib/telegram-bot-api/", "var/lib/telegram-bot-api/"):
+        if rel.startswith(prefix):
+            rel = rel[len(prefix):]
+            had_abs_prefix = True
+            break
+    variants: list[str] = [rel]
+    first_seg, sep, rest = rel.partition("/")
+    tokendir_like = first_seg in (token, f"bot{token}") or ":" in first_seg
+    if sep and (had_abs_prefix or tokendir_like):
+        variants.append(rest)
+    urls: list[str] = []
+    seen: set[str] = set()
+    for v in variants:
+        if v and v not in seen:
+            seen.add(v)
+            urls.append(f"{settings.bot_api_url}/file/bot{token}/{v}")
+    return urls
+
+
+async def _http_download(url: str, dest: Path) -> int:
+    """Скачивает url в dest (потоково, чанками 1 МБ). Возвращает HTTP-статус.
+
+    200 = файл записан полностью; остальные статусы — вызывающий код пробует
+    следующий вариант. Сетевые ошибки (обрыв/таймаут) пробрасываются выше.
+    """
+    import aiohttp
+
+    timeout = aiohttp.ClientTimeout(total=1800, sock_read=120)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(url) as resp:
+            if resp.status == 200:
+                with open(dest, "wb") as f:
+                    async for chunk in resp.content.iter_chunked(1 << 20):
+                        f.write(chunk)
+            return resp.status
+
+
+async def _copy_from_volume(file_path: str, dest: Path) -> bool:
+    """Резервное скачивание: прямой доступ к volume bot-api-data (ro mount).
+
+    Помогает, когда ни один HTTP-URL не подошёл (структура директорий сервера
+    отличается от ожидаемой). candidates включают поиск по basename в любых
+    поддиректориях (utils.local_bot_api). Копирование ПОТОКОВОЕ — видео бывают
+    сотни МБ, читать в память целиком нельзя.
+    """
+    from app.utils.local_bot_api import _resolve_local_file_candidates
+
+    for cand in _resolve_local_file_candidates(file_path):
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                with open(cand, "rb") as fsrc, open(dest, "wb") as fdst:
+                    while True:
+                        chunk = fsrc.read(1 << 20)
+                        if not chunk:
+                            break
+                        fdst.write(chunk)
+                log.info("fetch_telegram_video: файл взят из volume: %s", cand)
+                return True
+        except OSError as e:
+            log.warning("fetch_telegram_video: candidate %s нечитаем: %s", cand, e)
+    return False
+
+
 async def fetch_telegram_video(post_id: int) -> str:
     """Скачивает файл поста через Bot API в media_dir, возвращает новый file_path.
 
     Нужен для обработки постов из ЛС: у них есть только tg_file_id (файл не
-    скачан). Используется HTTP-скачивание через local-bot-api (bot.download()
-    не работает с --local — двойной путь → 404, см. media.py::_check_phash_duplicate).
-    Бросает ProcessingError-подобное исключение со человекочитаемым текстом.
+    скачан). Стратегия (HTTP-варианты → volume-фолбэк):
+      1. До 3 попыток, в каждой — все варианты URL (форматы file_path
+         различаются между версиями local-bot-api).
+      2. Паузы между попытками: getFile возвращает путь сразу, а файл крупных
+         видео local-bot-api может ещё докачивать на диск → 404 временами.
+      3. Если HTTP не удался — потоковое чтение из volume bot-api-data,
+         примонтированного в контейнер bot (compose: bot-api-data:/app/bot-api-data:ro).
+    Бросает RuntimeError с человекочитаемым текстом.
     """
     post = await posts_repo.get_post(post_id)
     if post is None:
@@ -160,38 +248,65 @@ async def fetch_telegram_video(post_id: int) -> str:
         raise RuntimeError(f"У поста #{post_id} нет tg_file_id — скачивать нечего")
 
     from app.bot.runtime import get_bot
-    from app.config.settings import settings as s
 
     bot = get_bot()
     file_info = await bot.get_file(post["tg_file_id"])
     if not file_info or not file_info.file_path:
         raise RuntimeError("getFile вернул пустой file_path")
 
-    import aiohttp
-
-    relative_path = file_info.file_path
-    prefix = "/var/lib/telegram-bot-api/"
-    if relative_path.startswith(prefix):
-        relative_path = relative_path[len(prefix):]
-        if "/" in relative_path:
-            relative_path = relative_path.split("/", 1)[1]
-    url = f"{s.bot_api_url}/file/bot{s.bot_token}/{relative_path}"
-
-    s.media_dir.mkdir(parents=True, exist_ok=True)
-    ext = Path(relative_path).suffix or ".mp4"
-    dest = Path(s.media_dir) / f"tg_{post_id}{ext}"
-
-    timeout = aiohttp.ClientTimeout(total=1800, sock_read=120)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.get(url) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"HTTP {resp.status} при скачивании файла")
-            with open(dest, "wb") as f:
-                async for chunk in resp.content.iter_chunked(1 << 20):
-                    f.write(chunk)
-
-    await posts_repo.set_file_info(
-        post_id, file_path=str(dest), file_size=dest.stat().st_size
+    # Диагностика: формат file_path — ключ к разгадке 404 (токен маскируем).
+    log.info(
+        "fetch_telegram_video #%s: getFile file_path=%r", post_id,
+        _mask_secret(file_info.file_path),
     )
-    log.info("fetch_telegram_video: пост #%s скачан → %s (%d байт)", post_id, dest, dest.stat().st_size)
-    return str(dest)
+
+    settings.media_dir.mkdir(parents=True, exist_ok=True)
+    ext = Path(file_info.file_path).suffix or ".mp4"
+    dest = Path(settings.media_dir) / f"tg_{post_id}{ext}"
+
+    import aiohttp  # noqa: F401 — для except ниже (ClientError)
+
+    urls = _download_url_variants(file_info.file_path)
+    last_status: int | str = 0
+    for attempt in range(3):
+        for url in urls:
+            try:
+                status = await _http_download(url, dest)
+            except (aiohttp.ClientError, TimeoutError, OSError) as e:
+                last_status = "сеть"
+                log.warning(
+                    "fetch_telegram_video #%s: %s → сетевая ошибка: %s",
+                    post_id, _mask_secret(url), e,
+                )
+                continue
+            if status == 200:
+                await posts_repo.set_file_info(
+                    post_id, file_path=str(dest), file_size=dest.stat().st_size
+                )
+                log.info(
+                    "fetch_telegram_video: пост #%s скачан по HTTP → %s (%d байт)",
+                    post_id, dest, dest.stat().st_size,
+                )
+                return str(dest)
+            last_status = status
+            log.warning(
+                "fetch_telegram_video #%s: HTTP %d → %s", post_id, status, _mask_secret(url)
+            )
+        if attempt < 2:
+            # Файл мог ещё докачиваться на диск local-bot-api — ждём и пробуем заново.
+            await asyncio.sleep(2 + attempt * 3)
+
+    if await _copy_from_volume(file_info.file_path, dest):
+        await posts_repo.set_file_info(
+            post_id, file_path=str(dest), file_size=dest.stat().st_size
+        )
+        log.info(
+            "fetch_telegram_video: пост #%s скачан из volume → %s (%d байт)",
+            post_id, dest, dest.stat().st_size,
+        )
+        return str(dest)
+
+    raise RuntimeError(
+        f"HTTP {last_status or 'сеть'} при скачивании файла "
+        "(проверены все варианты URL и чтение из volume)"
+    )
