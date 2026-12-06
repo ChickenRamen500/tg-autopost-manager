@@ -940,8 +940,20 @@ async def send_post_from_queue(queue_id: int) -> None:
     post = await posts_repo.get_next_pending(queue_id, shuffle=shuffle)
     if post is None:
         _clear_skip(queue_id)  # очередь пуста — норма, без логов
-        return  # очередь пуста
+        # v0.4.73: очередь НЕ пуста, но отправлять нечего — остались только
+        # посты, ожидающие обработки видео. Уведомление «Очередь закончилась»
+        # при этом не придёт никогда (pending > 0), а в канале тишина.
+        await _notify_blocked_by_processing(queue, channel)
+        return  # очередь пуста (или всё заблокировано обработкой)
     _clear_skip(queue_id)  # пост найден — все проверки пройдены: сбрасываем состояние пропуска
+    # v0.4.73: отправляемый пост появился — сбрасываем one-shot уведомления
+    # «заблокирована обработкой», чтобы при новой блокировке уведомить заново.
+    try:
+        from app.services.notifications import reset_blocked_by_processing
+
+        reset_blocked_by_processing(queue_id)
+    except Exception:  # noqa: BLE001 — уведомления не критичны
+        pass
 
     # Троттлинг (ТЗ §2.5.2 п.3) — защита от 429 при коротком интервале очереди
     now = time.monotonic()
@@ -1069,6 +1081,33 @@ async def send_post_now(post_id: int) -> str:
 
     await _deliver_post_with_retries(post, channel, queue)
     return ""
+
+
+async def _notify_blocked_by_processing(queue: dict, channel: dict) -> None:
+    """Уведомление «в очереди остались только необработанные видео» (v0.4.73).
+
+    Вызывается, когда get_next_pending не нашёл отправляемый пост, но pending
+    в очереди есть (очередь активна и в окне — проверки выше пройдены).
+    Если при этом ВСЕ остающиеся причины — обработка видео, админ получает
+    one-shot уведомление (спам-защита в notifications.py). Кейс: картинки и
+    обработанные видео ушли, «Очередь закончилась» не приходит (pending > 0),
+    в канале давно тишина.
+    """
+    try:
+        from app.services.notifications import notify_queue_blocked_by_processing
+
+        pending = await queues_repo.count_pending(queue["id"])
+        if not pending:
+            return
+        blocked = await posts_repo.count_processing_blocked(queue["id"])
+        if not blocked:
+            return  # посты есть, но не обработка тому виной (scheduled_time и т.п.)
+        channel_name = channel.get("name") or f"#{channel['id']}"
+        await notify_queue_blocked_by_processing(
+            queue["id"], queue["name"], channel_name, blocked
+        )
+    except Exception as e:  # noqa: BLE001 — уведомления не критичны
+        log.warning("Не удалось отправить уведомление о блокировке обработки: %s", e)
 
 
 async def _check_queue_notifications(queue: dict, channel: dict) -> None:

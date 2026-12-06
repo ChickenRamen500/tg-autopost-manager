@@ -56,6 +56,13 @@ services:
       context: .
       dockerfile: docker/Dockerfile
     restart: always
+    # v0.4.73: контейнер работает от root (раньше — appuser из Dockerfile).
+    # ПРИЧИНА: скачивание видео для обработки идёт чтением из volume
+    # bot-api-data (локальный Bot API сервер НЕ отдаёт файлы по HTTP —
+    # маршрута /file/bot<token>/ в нём нет). Файлы сервера создаются от root
+    # с правами 0600 (файлы) / 0711 (tokendir без «r» для других) — appuser
+    # получал Permission denied на ровном месте (пост #2324). root читает всё.
+    user: "0:0"
     # v0.4.69: аккуратная остановка при автоперезапуске (restart.trigger) и
     # деплоях: 90 сек на graceful shutdown (uvicorn завершает in-flight запросы,
     # scheduler останавливает джобы, aiogram закрывает сессию) до SIGKILL.

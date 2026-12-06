@@ -348,6 +348,31 @@ async def count_album_unprocessed(queue_id: int, media_group_id: str) -> int:
     return int(row["c"]) if row else 0
 
 
+async def count_processing_blocked(queue_id: int) -> int:
+    """Постов очереди, которые НЕ ОТПРАВЛЯЮТСЯ из-за обработки видео (v0.4.73).
+
+    Ровно те, что отфильтровывает get_next_pending: status='pending' +
+    needs_processing=1 + processing_status не processed/skipped. Если таких
+    в очереди «все pending» — очередь заблокирована обработкой: тик не может
+    ничего отправить, но и уведомление «Очередь закончилась» не придёт
+    (pending > 0). Для уведомления админа о такой блокировке.
+    """
+    db = get_db()
+    cur = await db.execute(
+        """
+        SELECT COUNT(*) AS c FROM posts
+        WHERE queue_id = ? AND status = 'pending'
+          AND needs_processing = 1
+          AND (processing_status IS NULL
+               OR processing_status NOT IN ('processed', 'skipped'))
+        """,
+        (queue_id,),
+    )
+    row = await cur.fetchone()
+    await cur.close()
+    return int(row["c"]) if row else 0
+
+
 async def get_post(post_id: int) -> dict[str, Any] | None:
     db = get_db()
     cur = await db.execute("SELECT * FROM posts WHERE id = ?", (post_id,))

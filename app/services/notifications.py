@@ -99,6 +99,46 @@ def reset_finished(queue_id: int) -> None:
     _last_finished.discard(queue_id)
 
 
+# v0.4.73: «очередь заблокирована обработкой видео» — one-shot как finished
+_last_blocked: set[int] = set()
+
+
+async def notify_queue_blocked_by_processing(
+    queue_id: int, queue_name: str, channel_name: str, blocked: int
+) -> None:
+    """«Отправка стоит: в очереди остались только необработанные видео» (v0.4.73).
+
+    Ситуация (фидбек): все картинки и обработанные видео ушли, в очереди
+    остались НЕОБРАБОТАННЫЕ — тик не может ничего отправить, но и уведомление
+    «Очередь закончилась» не придёт (pending > 0). В канале тишина, админ не
+    в курсе. One-shot: тик очереди ходит каждые interval_minutes — без one-shot
+    был бы спам. Сброс — reset_blocked_by_processing() при появлении
+    отправляемого поста (после обработки/скипа видео очередь снова живая).
+    """
+    if queue_id in _last_blocked:
+        return
+    _last_blocked.add(queue_id)
+
+    text = (
+        f"🎬 <b>Очередь ждёт обработки видео</b>\n"
+        f"Очередь #{queue_id} «{html.escape(queue_name)}» в канале «{html.escape(channel_name)}»:\n"
+        f"остались только посты с необработанными видео ({blocked} шт.) — "
+        f"отправка приостановлена, уведомление «Очередь закончилась» не придёт.\n"
+        f"Обработайте видео на странице «Обработка видео» "
+        f"или выберите «Отправить без обработки»."
+    )
+    await notify_admin(text)
+
+
+def reset_blocked_by_processing(queue_id: int) -> None:
+    """Сбрасывает one-shot флаг «заблокирована обработкой» (v0.4.73).
+
+    Вызывается, когда get_next_pending снова находит отправляемый пост —
+    если позже очередь снова заблокируется, уведомление уйдёт заново.
+    """
+    _last_blocked.discard(queue_id)
+
+
 async def notify_send_error(queue_id: int, queue_name: str, post_id: int, error: str) -> None:
     """Ошибка отправки поста (failed после max_attempts)."""
     text = (

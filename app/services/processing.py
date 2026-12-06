@@ -1,4 +1,4 @@
-"""Оркестрация обработки видео (v0.4.69, расширено v0.4.72): запуск ffmpeg-задач
+"""Оркестрация обработки видео (v0.4.69, расширено v0.4.73): запуск ffmpeg-задач
 фоном, разрез на посты, удаление оригинала, скачивание видео из Telegram.
 
 Посты с needs_processing=1 и processing_status='pending' обрабатываются на
@@ -14,6 +14,13 @@
 Разрез (split_minutes > 0): ffmpeg создаёт N частей; часть 1 становится
 file_path исходного поста, для частей 2..N создаются посты-клоны (та же
 очередь/подпись, « (ч. i/N)»), идущие после исходного по created_at.
+
+Скачивание из ТГ (v0.4.73): ТОЛЬКО через volume bot-api-data. Локальный Bot
+API сервер не отдаёт файлы по HTTP в принципе (маршрута /file/bot<token>/
+в tdlib/telegram-bot-api нет ни в одном релизе — это фича облачного
+api.telegram.org), поэтому любые URL-варианты давали гарантированный 404
+(посты #2324/#2325). Права: файлы сервера создаются от root (0600/0711) —
+контейнер bot работает от root (docker-compose: user: "0:0").
 """
 from __future__ import annotations
 
@@ -192,86 +199,39 @@ async def _apply_results(
 # ---------------------------------------------------------------------------
 
 def _mask_secret(text: str) -> str:
-    """Маскирует токен бота в URL/путях, попадающих в логи."""
-    token = settings.bot_token
-    return text.replace(token, "bot***") if token else text
+    """Маскирует токен бота в URL/путях, попадающих в логи.
 
-
-def _download_url_variants(file_path: str) -> list[str]:
-    """Все правдоподобные HTTP-URL для скачивания файла с local-bot-api.
-
-    getFile при --local возвращает file_path в РАЗНЫХ форматах в зависимости
-    от версии сервера:
-      - абсолютный: /var/lib/telegram-bot-api/<tokendir>/videos/file_N.mp4
-      - относительный: videos/file_N.mp4
-      - редкие сборки: <tokendir>/videos/file_N.mp4 (без /var/lib/...), причём
-        директория токена бывает и <token> (с двоеточием), и <bot_id> (цифры)
-    Рабочий URL: {api}/file/bot{token}/{path БЕЗ директории токена}.
-    Сервер отдаёт 404 на неверные варианты — пробуем все по очереди
-    (лишние попытки безвредны: 404 → следующий вариант).
+    v0.4.73: маскируются ОБЕ формы записи — «bot123:ABC» (в URL) и сырой
+    «123:ABC» (в путях volume). Раньше маскировалась только та форма, что
+    лежит в settings, и лог кандидата с tokendir без префикса bot уходил
+    с ПОЛНЫМ токеном (пост #2324, «candidate /app/bot-api-data/<token>/...»).
+    Формы различимы после маскирования: bot-префикс → «bot***», сырой → «***».
     """
-    import re  # noqa: F401 — зарезервировано для будущих эвристик путей
-
     token = settings.bot_token
-    bot_id = token.split(":", 1)[0] if ":" in token else ""
-    rel = file_path.lstrip("/")
-    had_abs_prefix = False
-    for prefix in ("/var/lib/telegram-bot-api/", "var/lib/telegram-bot-api/"):
-        if rel.startswith(prefix):
-            rel = rel[len(prefix):]
-            had_abs_prefix = True
-            break
-    variants: list[str] = [rel]
-    first_seg, sep, rest = rel.partition("/")
-    tokendir_like = (
-        first_seg in (token, f"bot{token}", bot_id)
-        or ":" in first_seg
-        or (bool(bot_id) and first_seg.startswith(bot_id))
-    )
-    if sep and (had_abs_prefix or tokendir_like):
-        variants.append(rest)
-    # Обратный случай: file_path без директории токена, а сервер ждёт её в URL
-    # (структура <bot_id>/videos/...) — добавляем вариант с префиксом bot_id.
-    if bot_id and not rel.startswith(bot_id + "/"):
-        variants.append(f"{bot_id}/{rel}")
-    urls: list[str] = []
-    seen: set[str] = set()
-    for v in variants:
-        if v and v not in seen:
-            seen.add(v)
-            urls.append(f"{settings.bot_api_url}/file/bot{token}/{v}")
-    return urls
-
-
-async def _http_download(url: str, dest: Path) -> int:
-    """Скачивает url в dest (потоково, чанками 1 МБ). Возвращает HTTP-статус.
-
-    200 = файл записан полностью; остальные статусы — вызывающий код пробует
-    следующий вариант. Сетевые ошибки (обрыв/таймаут) пробрасываются выше.
-    """
-    import aiohttp
-
-    timeout = aiohttp.ClientTimeout(total=1800, sock_read=120)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.get(url) as resp:
-            if resp.status == 200:
-                with open(dest, "wb") as f:
-                    async for chunk in resp.content.iter_chunked(1 << 20):
-                        f.write(chunk)
-            return resp.status
+    if not token:
+        return text
+    text = text.replace(f"bot{token}", "bot***")
+    return text.replace(token, "***")
 
 
 async def _copy_from_volume(file_path: str, dest: Path) -> bool:
-    """Резервное скачивание: прямой доступ к volume bot-api-data (ro mount).
+    """Читает файл local-bot-api из volume bot-api-data (ro mount) в dest.
 
-    Помогает, когда ни один HTTP-URL не подошёл (структура директорий сервера
-    отличается от ожидаемой). candidates включают поиск по basename в любых
-    поддиректориях (utils.local_bot_api). Копирование ПОТОКОВОЕ — видео бывают
-    сотни МБ, читать в память целиком нельзя.
+    ЕДИНСТВЕННЫЙ рабочий способ получить файл (v0.4.73): локальный Bot API
+    сервер не отдаёт файлы по HTTP (маршрута /file/bot<token>/<path> в
+    tdlib/telegram-bot-api нет ни в одном релизе — HttpConnection парсит
+    только /bot<token>/<метод>, и отдаёт JSON, а не байты). Файл при этом
+    физически лежит на диске сервера: <files_dir>/<токен>/videos/file_N
+    (tokendir = сырой токен БЕЗ префикса bot — Client.cpp:
+    files_dir_ = files_directory + bot_token + '/').
 
-    v0.4.72: до 3 сканов с паузами + проверка стабильности размера (файл может
-    ещё дописываться на диск; раньше единственный проход читал файл размера 0
-    или недописанный и фолбэк считался проваленным).
+    candidates включают все форматы пути и поиск по basename в любых
+    поддиректориях (utils.local_bot_api). Копирование ПОТОКОВОЕ — видео
+    бывают сотни МБ, читать в память целиком нельзя.
+
+    v0.4.73: маскирование токена в логах (путь кандидата и текст OSError
+    содержали полный токен); до 3 сканов с паузами + проверка стабильности
+    размера (файл может ещё дописываться на диск сервера — v0.4.72).
     """
     from app.utils.local_bot_api import _resolve_local_file_candidates
 
@@ -284,7 +244,10 @@ async def _copy_from_volume(file_path: str, dest: Path) -> bool:
                 size_a = cand.stat().st_size
                 await asyncio.sleep(1.0)
                 if not cand.is_file() or cand.stat().st_size != size_a:
-                    log.info("fetch_telegram_video: candidate %s ещё дописывается", cand)
+                    log.info(
+                        "fetch_telegram_video: candidate %s ещё дописывается",
+                        _mask_secret(str(cand)),
+                    )
                     continue
                 with open(cand, "rb") as fsrc, open(dest, "wb") as fdst:
                     while True:
@@ -292,21 +255,30 @@ async def _copy_from_volume(file_path: str, dest: Path) -> bool:
                         if not chunk:
                             break
                         fdst.write(chunk)
-                log.info("fetch_telegram_video: файл взят из volume: %s", cand)
+                log.info(
+                    "fetch_telegram_video: файл взят из volume: %s",
+                    _mask_secret(str(cand)),
+                )
                 return True
             except OSError as e:
-                log.warning("fetch_telegram_video: candidate %s нечитаем: %s", cand, e)
+                # v0.4.73: маскируем и путь, и текст ошибки — текст Permission
+                # denied содержит полный путь с токеном.
+                log.warning(
+                    "fetch_telegram_video: candidate %s нечитаем: %s",
+                    _mask_secret(str(cand)), _mask_secret(str(e)),
+                )
         if scan < 2:
             await asyncio.sleep(3)
     return False
 
 
 async def _log_volume_diagnostics(file_path: str) -> None:
-    """Диагностика полного провала скачивания (v0.4.72).
+    """Диагностика полного провала скачивания (v0.4.72, маскирование v0.4.73).
 
     Логирует содержимое volume bot-api-data (2 уровня) и результаты basename-
     поиска — по этому логу видно: файл физически отсутствует на диске сервера,
-    лежит в другом tokendir, или volume не примонтирован. Токен маскируется.
+    лежит в другом tokendir, volume не примонтирован или закрыт правами.
+    Токен маскируется в ОБЕИХ формах (URL и пути volume).
     """
     from app.utils.local_bot_api import _local_api_mount, _resolve_local_file_candidates
 
@@ -325,28 +297,39 @@ async def _log_volume_diagnostics(file_path: str) -> None:
                             "fetch_telegram_video: volume:   %s", _mask_secret(str(sub))
                         )
     except OSError as e:
-        log.error("fetch_telegram_video: volume недоступен: %s", e)
+        # Текст OSError содержит путь с токеном — маскируем (v0.4.73).
+        log.error("fetch_telegram_video: volume недоступен (права?): %s", _mask_secret(str(e)))
     try:
         cands = [str(c) for c in _resolve_local_file_candidates(file_path)]
         log.error("fetch_telegram_video: candidates=%s", [_mask_secret(c) for c in cands])
     except Exception as e:  # noqa: BLE001
-        log.error("fetch_telegram_video: candidates не построены: %s", e)
+        log.error("fetch_telegram_video: candidates не построены: %s", _mask_secret(str(e)))
 
 
 async def fetch_telegram_video(post_id: int) -> str:
-    """Скачивает файл поста через Bot API в media_dir, возвращает новый file_path.
+    """Скачивает файл поста из Telegram в media_dir, возвращает новый file_path.
 
     Нужен для обработки постов из ЛС: у них есть только tg_file_id (файл не
-    скачан). Стратегия (HTTP-варианты → volume-фолбэк):
-      1. До 3 попыток; в каждой — СВЕЖЕЕ getFile (файл мог появиться/сменить
-         формат пути) + все варианты URL (форматы file_path различаются между
-         версиями local-bot-api).
-      2. Паузы между попытками: getFile возвращает путь сразу, а файл крупных
-         видео local-bot-api может ещё докачивать на диск → 404 временами.
-      3. Если HTTP не удался — потоковое чтение из volume bot-api-data,
-         примонтированного в контейнер bot (compose: bot-api-data:/app/bot-api-data:ro),
-         тоже с ретраями и проверкой стабильности размера.
-      4. Полный провал → диагностика volume в лог (видно, есть ли файл физически).
+    скачан). Стратегия (v0.4.73) — ЧТЕНИЕ ИЗ VOLUME bot-api-data, без HTTP:
+
+      1. Свежий getFile (до 3 попыток): сервер начинает скачивание файла,
+         если тот ещё не на диске, и возвращает путь вида
+         /var/lib/telegram-bot-api/<токен>/videos/file_N (tokendir = сырой
+         токен без префикса bot — Client.cpp:
+         files_dir_ = files_directory + bot_token + '/').
+      2. Потоковое чтение из volume bot-api-data (compose:
+         bot-api-data:/app/bot-api-data:ro) по candidates — все форматы пути
+         + basename-поиск, до 3 сканов с паузами (файл мог ещё дописываться).
+      3. Провал → диагностика volume в лог + RuntimeError с причинами.
+
+    ПОЧЕМУ БЕЗ HTTP: локальный Bot API сервер не реализует маршрут
+    /file/bot<token>/<path> (это умеет только облачный api.telegram.org) —
+    все варианты URL гарантированно давали 404 (посты #2324/#2325, логи
+    2026-12-06: три варианта × три попытки → 404 при существующем файле).
+
+    ПРАВА: файлы сервера создаются от root (файлы 0600, tokendir 0711) —
+    контейнер bot должен работать от root (compose: user: "0:0" в сервисе
+    bot), иначе Permission denied (баг репорта поста #2324).
     Бросает RuntimeError с человекочитаемым текстом.
     """
     post = await posts_repo.get_post(post_id)
@@ -362,60 +345,38 @@ async def fetch_telegram_video(post_id: int) -> str:
     settings.media_dir.mkdir(parents=True, exist_ok=True)
     dest = Path(settings.media_dir) / f"tg_{post_id}.mp4"
 
-    import aiohttp  # noqa: F401 — для except ниже (ClientError)
-
-    last_status: int | str = 0
-    last_file_path = ""
+    # Свежий getFile (до 3 попыток): запускает скачивание файла сервером,
+    # если тот ещё не на диске, и даёт актуальный file_path.
+    file_info = None
     for attempt in range(3):
-        # Свежий getFile в каждой попытке: путь может появиться/сменить формат
         try:
             file_info = await bot.get_file(post["tg_file_id"])
-        except Exception as e:  # noqa: BLE001 — сетевые/API-ошибки getFile
-            last_status = "getFile"
-            log.warning("fetch_telegram_video #%s: getFile не удался: %s", post_id, e)
-            await asyncio.sleep(3 + attempt * 4)
-            continue
-        if not file_info or not file_info.file_path:
-            last_status = "getFile"
-            log.warning("fetch_telegram_video #%s: getFile вернул пустой file_path", post_id)
-            await asyncio.sleep(3 + attempt * 4)
-            continue
-        last_file_path = file_info.file_path
-        # Диагностика: формат file_path — ключ к разгадке 404 (токен маскируем).
-        log.info(
-            "fetch_telegram_video #%s: попытка %d, getFile file_path=%r",
-            post_id, attempt + 1, _mask_secret(file_info.file_path),
-        )
-
-        urls = _download_url_variants(file_info.file_path)
-        for url in urls:
-            try:
-                status = await _http_download(url, dest)
-            except (aiohttp.ClientError, TimeoutError, OSError) as e:
-                last_status = "сеть"
-                log.warning(
-                    "fetch_telegram_video #%s: %s → сетевая ошибка: %s",
-                    post_id, _mask_secret(url), e,
-                )
-                continue
-            if status == 200:
-                await posts_repo.set_file_info(
-                    post_id, file_path=str(dest), file_size=dest.stat().st_size
-                )
-                log.info(
-                    "fetch_telegram_video: пост #%s скачан по HTTP → %s (%d байт)",
-                    post_id, dest, dest.stat().st_size,
-                )
-                return str(dest)
-            last_status = status
+            if file_info and file_info.file_path:
+                break
             log.warning(
-                "fetch_telegram_video #%s: HTTP %d → %s", post_id, status, _mask_secret(url)
+                "fetch_telegram_video #%s: getFile вернул пустой file_path (попытка %d/3)",
+                post_id, attempt + 1,
             )
-        # Файл мог ещё докачиваться на диск local-bot-api — ждём и пробуем заново.
+            file_info = None
+        except Exception as e:  # noqa: BLE001 — сетевые/API-ошибки getFile
+            log.warning(
+                "fetch_telegram_video #%s: getFile не удался (попытка %d/3): %s",
+                post_id, attempt + 1, e,
+            )
         if attempt < 2:
-            await asyncio.sleep(2 + attempt * 3)
+            await asyncio.sleep(3 + attempt * 4)
+    if not file_info or not file_info.file_path:
+        raise RuntimeError(
+            "getFile не вернул file_path — local-bot-api не скачал файл "
+            "(проверьте, что сервер запущен и бот разлогинен с облачного API: logOut)"
+        )
+    file_path = file_info.file_path
+    log.info(
+        "fetch_telegram_video #%s: getFile file_path=%r — читаю из volume bot-api-data",
+        post_id, _mask_secret(file_path),
+    )
 
-    if last_file_path and await _copy_from_volume(last_file_path, dest):
+    if await _copy_from_volume(file_path, dest):
         await posts_repo.set_file_info(
             post_id, file_path=str(dest), file_size=dest.stat().st_size
         )
@@ -425,8 +386,11 @@ async def fetch_telegram_video(post_id: int) -> str:
         )
         return str(dest)
 
-    await _log_volume_diagnostics(last_file_path)
+    await _log_volume_diagnostics(file_path)
     raise RuntimeError(
-        f"HTTP {last_status or 'сеть'} при скачивании файла "
-        "(проверены все варианты URL и чтение из volume)"
+        "Файл недоступен в volume bot-api-data. Возможные причины: "
+        '(1) права доступа — в docker-compose у сервиса bot должен быть user: "0:0" '
+        "(файлы local-bot-api создаются от root, прежний appuser получал Permission denied); "
+        "(2) volume bot-api-data не примонтирован; "
+        "(3) сервер ещё не дописал файл (см. ДИАГНОСТИКА в логе выше)"
     )

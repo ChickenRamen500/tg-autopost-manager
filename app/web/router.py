@@ -1875,12 +1875,20 @@ async def page_processing(request: Request, _user: str = Depends(verify_web_user
     return templates.TemplateResponse(request, "pages/processing.html", ctx)
 
 
-async def _get_processing_post(post_id: int) -> dict[str, Any]:
-    """Пост для страницы обработки: должен существовать и быть видео на обработку."""
+async def _get_processing_post(post_id: int, *, require_marked: bool = True) -> dict[str, Any]:
+    """Пост для страницы обработки: должен существовать и быть видео на обработку.
+
+    require_marked=False — для skip/unmark (v0.4.73): флаг «нужна обработка»
+    мог быть снят ПОКА страница была открыта (автоответ «Нет» в ЛС через
+    30 мин / sweep_stale_video_awaiting / ответ в ЛС) — раньше кнопка
+    «Отправить без обработки» падала с 400 «Пост #N не помечен „нужна
+    обработка“» (#2377). Пропуск и снятие флага — идемпотентные операции:
+    выполняем их независимо от текущего флага.
+    """
     p = await posts_repo.get_post(post_id)
     if p is None:
         raise HTTPException(status_code=404, detail=f"Пост #{post_id} не найден")
-    if not p.get("needs_processing"):
+    if require_marked and not p.get("needs_processing"):
         raise HTTPException(status_code=400, detail=f"Пост #{post_id} не помечен «нужна обработка»")
     p.update(_processing_badges(p))
     return p
@@ -2187,8 +2195,13 @@ async def web_processing_skip(
     request: Request,
     _user: str = Depends(verify_web_user),
 ) -> RedirectResponse:
-    """«Отправить без обработки»: снимаем блокировку отправки."""
-    p = await _get_processing_post(post_id)
+    """«Отправить без обработки»: снимаем блокировку отправки.
+
+    v0.4.73: require_marked=False — пост мог потерять флаг «нужна обработка»
+    пока страница была открыта (автоответ «Нет» в ЛС) — раньше это давало
+    400 «Пост #N не помечен „нужна обработка“» (#2377). Операция идемпотентна.
+    """
+    p = await _get_processing_post(post_id, require_marked=False)
     if p.get("processing_status") == "processing" or _processing_running(post_id):
         raise HTTPException(status_code=409, detail="Обработка идёт — дождитесь завершения")
     await posts_repo.set_processing_flags(
@@ -2203,7 +2216,12 @@ async def web_processing_skip(
         await archive_post_after_processing(post_id)
     except Exception as e:  # noqa: BLE001
         log.warning("web: архивация после skip #%s не удалась: %s", post_id, e)
-    return _redirect_back(request)
+    # v0.4.73: после skip пост исчезает со страницы обработки (needs_processing=0)
+    # — возврат с редактора ведёт на список, иначе пользователь попадёт на 400.
+    back = _redirect_back(request)
+    if f"/processing/{post_id}" in str(back.headers.get("location", "")):
+        return RedirectResponse(url="/processing", status_code=303)
+    return back
 
 
 @router.post("/web/processing/{post_id}/retry")
@@ -2229,8 +2247,12 @@ async def web_processing_unmark(
     request: Request,
     _user: str = Depends(verify_web_user),
 ) -> RedirectResponse:
-    """Полностью снять флаг «нужна обработка» (скрыть со страницы обработки)."""
-    p = await _get_processing_post(post_id)
+    """Полностью снять флаг «нужна обработка» (скрыть со страницы обработки).
+
+    v0.4.73: require_marked=False — идемпотентная операция, не падаем если
+    флаг уже снят (см. _get_processing_post).
+    """
+    p = await _get_processing_post(post_id, require_marked=False)
     if p.get("processing_status") == "processing" or _processing_running(post_id):
         raise HTTPException(status_code=409, detail="Обработка идёт — дождитесь завершения")
     await posts_repo.set_processing_flags(
