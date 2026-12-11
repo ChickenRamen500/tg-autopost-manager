@@ -417,15 +417,19 @@ class Worker:
         )
 
         # v0.4.69: чекбокс «нужна обработка» из расширения — применяется после
-        # скачивания, когда file_type известен точно. Только видео; пост уходит
-        # в раздел «Обработка видео» (отправка блокируется до обработки).
-        if result["file_type"] == "video" and payload.get("needs_processing"):
+        # скачивания, когда file_type известен точно. v0.4.74: и для КАРТИНОК
+        # (тот же пайплайн замазывания марок); пост уходит в раздел «Обработка
+        # видео», отправка блокируется до обработки.
+        if result["file_type"] in ("video", "photo") and payload.get("needs_processing"):
             fresh = await posts_repo.get_post(post_id)
             if fresh and not fresh.get("needs_processing") and not fresh.get("was_processed"):
                 await posts_repo.set_processing_flags(
                     post_id, needs_processing=True, processing_status="pending"
                 )
-                log.info("Worker: пост #%s — видео помечено «нужна обработка» (из расширения)", post_id)
+                log.info(
+                    "Worker: пост #%s — %s помечено «нужна обработка» (из расширения)",
+                    post_id, result["file_type"],
+                )
         # Политика очереди (crop_video) — если пост уже привязан к очереди.
         try:
             await posts_repo.apply_queue_video_policy(post_id)

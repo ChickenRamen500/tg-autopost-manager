@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Обработка видео #{{ post.id }} — TG Media Queue Bot{% endblock %}
+{% block title %}Обработка {% if is_image %}изображения{% else %}видео{% endif %} #{{ post.id }} — TG Media Queue Bot{% endblock %}
 
 {% block extra_head %}
 <style>
@@ -15,12 +15,13 @@
 
 {% block content %}
 <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
-    <h1 class="h3 mb-0"><i class="bi bi-sliders2"></i> Обработка видео #{{ post.id }}</h1>
+    <h1 class="h3 mb-0"><i class="bi bi-sliders2"></i> Обработка {% if is_image %}изображения{% else %}видео{% endif %} #{{ post.id }}</h1>
     <span class="badge {{ post.pstatus_badge }}">{{ post.pstatus_label }}</span>
 </div>
 <p class="text-muted small">
     Источник: {{ post.source_type }} · Очередь: {% if queue_name %}<a href="/queues/{{ post.queue_id }}">{{ queue_name }}</a>{% else %}Входящие{% endif %}
-    {% if probe.duration %} · Длительность: {{ '%.1f'|format(probe.duration) }} сек · {{ probe.width }}×{{ probe.height }} px{% endif %}
+    {% if probe.duration %} · Длительность: {{ '%.1f'|format(probe.duration) }} сек{% endif %}
+    {% if probe.width %} · {{ probe.width }}×{{ probe.height }} px{% endif %}
     {% if post.file_size %} · {{ (post.file_size / 1048576) | round(1) }} МБ{% endif %}
 </p>
 
@@ -47,12 +48,14 @@
 </div>
 {% endif %}
 
-{% if ffmpeg_ok and probe.duration %}
+{% if ffmpeg_ok and (probe.duration or is_image) %}
 <div class="row g-4">
     <div class="col-lg-7">
         <div class="card h-100">
-            <div class="card-header"><i class="bi bi-camera-reels"></i> Кадры видео — рисуйте прямоугольники для замазывания марок</div>
+            <div class="card-header"><i class="bi {% if is_image %}bi-image{% else %}bi-camera-reels{% endif %}"></i>
+                {% if is_image %}Изображение — рисуйте прямоугольники для замазывания марок{% else %}Кадры видео — рисуйте прямоугольники для замазывания марок{% endif %}</div>
             <div class="card-body">
+                {% if not is_image %}
                 <ul class="nav nav-pills mb-2" id="vproc-frame-tabs">
                     {% for f in frames %}
                     <li class="nav-item">
@@ -62,14 +65,15 @@
                     </li>
                     {% endfor %}
                 </ul>
+                {% endif %}
                 <div class="vproc-frame-wrap" id="vproc-frame-wrap">
-                    <img id="vproc-frame-img" src="{{ frames[0].url }}" alt="Кадр видео">
+                    <img id="vproc-frame-img" src="{{ frames[0].url }}" alt="{% if is_image %}Изображение{% else %}Кадр видео{% endif %}">
                     <canvas id="vproc-canvas" class="vproc-canvas"></canvas>
                 </div>
                 <p class="small text-muted mt-2 mb-0">
-                    Зоны применяются ко всему видео (марки обычно статичны). Выберите режим
+                    Зоны применяются к {% if is_image %}всему изображению{% else %}всему видео (марки обычно статичны){% endif %}. Выберите режим
                     «Размытие» или «Цветной прямоугольник», при необходимости цвет — и
-                    обведите зону мышью на любом кадре. Кадры переключаются сверху.
+                    обведите зону мышью{% if not is_image %} на любом кадре. Кадры переключаются сверху{% endif %}.
                 </p>
             </div>
         </div>
@@ -127,7 +131,7 @@
         </div>
 
         <div class="card mb-4">
-            <div class="card-header"><i class="bi bi-file-earmark-arrow-down"></i> Качество и разрез</div>
+            <div class="card-header"><i class="bi bi-file-earmark-arrow-down"></i> {% if is_image %}Качество{% else %}Качество и разрез{% endif %}</div>
             <div class="card-body">
                 <label class="form-label small mb-1" for="quality">Качество</label>
                 <select class="form-select form-select-sm mb-3" id="quality">
@@ -135,12 +139,14 @@
                     <option value="medium" {% if config.quality == 'medium' %}selected{% endif %}>Немного пожать (файл ощутимо меньше)</option>
                     <option value="small" {% if config.quality == 'small' %}selected{% endif %}>Сильно пожать (быстрая загрузка)</option>
                 </select>
+                {% if not is_image %}
                 <label class="form-label small mb-1" for="split-minutes">
                     Разрез видео: длительность одной части (минут, 0 = не резать)
                 </label>
                 <input type="number" min="0" max="600" class="form-control form-control-sm" id="split-minutes"
                        value="{{ config.split_minutes if config.split_minutes else 0 }}">
                 <div class="small text-muted mt-2" id="vproc-split-hint"></div>
+                {% endif %}
             </div>
         </div>
 
@@ -394,11 +400,17 @@
         el.addEventListener("input", updateCropInfo);
     });
 
-    // --- Разрез: подсказка ---
+    // --- Разрез: подсказка (v0.4.74: для картинок поля split нет — гвард) ---
     var splitInput = document.getElementById("split-minutes");
     var splitHint = document.getElementById("vproc-split-hint");
     var splitHidden = document.getElementById("split-hidden");
     function updateSplitHint() {
+        if (!splitInput) {
+            // Картинка: разрез неприменим — всегда 0, чтобы сервер получил 0
+            if (splitHidden) splitHidden.value = "0";
+            if (splitHint) splitHint.textContent = "";
+            return;
+        }
         var mins = parseInt(splitInput.value || 0, 10) || 0;
         splitHidden.value = String(mins);
         if (mins > 0 && probeDur > 0) {
@@ -408,7 +420,7 @@
             splitHint.textContent = "";
         }
     }
-    splitInput.addEventListener("input", updateSplitHint);
+    if (splitInput) splitInput.addEventListener("input", updateSplitHint);
     updateSplitHint();
 
     // --- Синхронизация скрытых полей перед отправкой ---

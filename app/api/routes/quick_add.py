@@ -211,6 +211,8 @@ async def quick_add(body: QuickAddRequest, request: Request) -> dict[str, Any]:
             # v0.4.69: worker применит флаг к видео после скачивания (file_type
             # известен точно только после скачивания/конвертации).
             "needs_processing": bool(body.needs_processing),
+            # v0.4.74: флаг теперь применяется и к КАРТИНКАМ (worker пометит
+            # после скачивания file_type в video/photo).
         },
     )
     # Политика очереди (crop_video) применяется и здесь (для не-видео постов
@@ -358,8 +360,11 @@ async def quick_add_upload(
         status="pending",
         media_group_id=media_group_id,
         # v0.4.69: чекбокс «нужна обработка» из пикера расширения (для видео).
-        needs_processing=(guessed_type == "video" and _checkbox_str(needs_processing)),
-        processing_status=("pending" if (guessed_type == "video" and _checkbox_str(needs_processing)) else None),
+        # v0.4.74: и для КАРТИНОК — тот же пайплайн замазывания марок.
+        needs_processing=(guessed_type in ("video", "photo") and _checkbox_str(needs_processing)),
+        processing_status=(
+            "pending" if (guessed_type in ("video", "photo") and _checkbox_str(needs_processing)) else None
+        ),
     )
 
     # pHash для изображений: визуальный дедуп (ТЗ §2.4.3)

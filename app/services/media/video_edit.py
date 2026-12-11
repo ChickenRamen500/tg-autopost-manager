@@ -1,5 +1,10 @@
 """Видеоредактор через ffmpeg (v0.4.69): кроп, замазывание марок, сжатие, разрез.
 
+v0.4.74: обработка КАРТИНОК (photo) тем же пайплайном — is_image_file /
+process_image / extract_image_preview. Зоны/кроп — один и тот же
+build_filter_chain; качество — IMAGE_QUALITY (JPEG qscale + downscale);
+разрез для картинок не имеет смысла и игнорируется.
+
 Страница «Обработка видео» хранит конфиг в posts.processing_config (JSON):
     {
       "crop":        {"left": 0, "right": 0, "top": 0, "bottom": 0},  # пиксели
@@ -35,6 +40,16 @@ log = logging.getLogger("media.video_edit")
 FFMPEG_TIMEOUT_SECONDS = 3600  # 1 час — большие видео + re-encode
 FRAME_POSITIONS = (0.10, 0.35, 0.65, 0.90)  # 4 кадра: начало-середина-конец
 DEFAULT_FRAME_WIDTH = 640  # ширина JPG-кадра для редактора
+
+# v0.4.74: картинки обрабатываются тем же пайплайном (кроп/замазывание зон).
+# Анимированные webp/gif сюда НЕ входят: у них есть длительность → их обрабатывает
+# видео-пайплайн (extract_frames/process_video), как раньше.
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".avif"}
+
+
+def is_image_file(path: str | Path) -> bool:
+    """True, если файл — статичная картинка (обрабатывается image-пайплайном)."""
+    return Path(path).suffix.lower() in IMAGE_EXTS
 
 
 class ProcessingError(Exception):
@@ -139,6 +154,36 @@ async def extract_frames(
     return paths
 
 
+async def extract_image_preview(
+    src: str | Path,
+    out_dir: str | Path,
+    *,
+    width: int = DEFAULT_FRAME_WIDTH,
+) -> Path:
+    """Превью картинки для редактора зон (v0.4.74): out_dir/frame_0.jpg.
+
+    Уменьшенная копия (scale до width по большей стороне) — редактор грузит её
+    как «кадр», зоны рисуются в нормированных координатах и применяются
+    к оригиналу. Аналог extract_frames для видео: кэш + то же имя frame_0.jpg.
+    """
+    src = Path(src)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / "frame_0.jpg"
+    await _run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(src),
+            "-frames:v", "1", "-vf", f"scale='min({width},iw)':-2",
+            "-q:v", "4", str(out),
+        ],
+        timeout=120,
+    )
+    if not out.is_file() or out.stat().st_size == 0:
+        raise ProcessingError("ffmpeg не создал превью картинки (битый файл?)")
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Фильтр-цепочка
 # ---------------------------------------------------------------------------
@@ -238,18 +283,28 @@ def build_filter_chain(
 
     base = "[0:v]"
 
+    # v0.4.74: BUGFIX — ФИЛЬТРГРАФ. После метки входа [0:v] первый фильтр идёт
+    # БЕЗ запятой: [0:v]drawbox=... — валидно; [0:v],drawbox=... → ffmpeg
+    # «No such filter: ''» → обработка падала. Затрагивало ЛЮБЫЕ конфиги
+    # с color-зонами (только drawbox, или drawbox+blur): ведущая запятая была
+    # в обеих ветках. Воспроизведено на ffmpeg 7.1 (bash + python subprocess).
+    # Работали только blur-зоны-без-color (head = [0:v] без запятой) и
+    # кроп/масштаб через tail после overlay.
     # --- Только inline-зоны (drawbox) и/или хвост: простая цепочка ---
     if not blur_parts:
         items = color_parts + tail
         if not items:
             return None
-        return base + "," + ",".join(items)
+        return base + ",".join(items)
 
     # --- Есть blur-зоны: split/crop/boxblur/overlay-граф ---
     segments: list[str] = []
     head_items = list(color_parts)
-    head = base + ("," + ",".join(head_items) if head_items else "")
-    segments.append(head + f"split={len(blur_parts) + 1}[base]" + "".join(f"[bz{i}]" for i in range(len(blur_parts))))
+    # head: [0:v]drawbox=...[,drawbox=...] — без ведущей запятой (см. BUGFIX)
+    head = base + (",".join(head_items) if head_items else "")
+    # Запятая между цепочкой drawbox и split есть ТОЛЬКО когда drawbox есть.
+    head_sep = "," if head_items else ""
+    segments.append(head + head_sep + f"split={len(blur_parts) + 1}[base]" + "".join(f"[bz{i}]" for i in range(len(blur_parts))))
     cur = "base"
     last_overlay = ""
     for i, (x, y, w, h) in enumerate(blur_parts):
@@ -281,6 +336,14 @@ QUALITY_PRESETS: dict[str, dict[str, Any]] = {
     "medium": {"crf": 24, "preset": "veryfast", "audio": "128k", "max_height": 1080},
     # «Сильно пожать»: быстро загрузить (700 МБ → ~100 МБ).
     "small": {"crf": 30, "preset": "veryfast", "audio": "96k", "max_height": 720},
+}
+
+# v0.4.74: качество для КАРТИНОК. qscale — только для JPEG-выхода
+# (2 ≈ без потерь, 7 ≈ заметное сжатие); max_height — downscale как у видео.
+IMAGE_QUALITY: dict[str, dict[str, Any]] = {
+    "max": {"qscale": 2, "max_height": None},
+    "medium": {"qscale": 4, "max_height": 1080},
+    "small": {"qscale": 7, "max_height": 720},
 }
 
 
@@ -385,3 +448,61 @@ async def process_video(
         if f.stat().st_size == 0:
             raise ProcessingError(f"Выходной файл пустой: {f.name}")
     return outs
+
+
+async def process_image(
+    src: str | Path,
+    config: dict[str, Any],
+    *,
+    work_dir: str | Path,
+) -> list[Path]:
+    """Обрабатывает КАРТИНКУ по конфигу (v0.4.74). Возвращает [выходной файл].
+
+    Тот же конфиг, что и у видео: zones (замазывание марок) + crop + quality.
+    split_minutes игнорируется (у картинки нет длительности). Выходной формат:
+    .jpg/.png/.webp — как у исходника (bmp/avif → .jpg: ffmpeg-энкодеры
+    надёжнее). Зоны и кроп — общий build_filter_chain; качество —
+    IMAGE_QUALITY (JPEG qscale + downscale по max_height).
+    Оригинал НЕ трогается — решение о удалении принимает вызывающий код.
+    """
+    src = Path(src)
+    if not src.is_file():
+        raise ProcessingError(f"Исходный файл не найден: {src}")
+    cfg = normalize_config(config)
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    info = await probe_video(src)  # работает и для картинок: duration=0
+    if info["width"] <= 0 or info["height"] <= 0:
+        raise ProcessingError("Не удалось определить размеры картинки (битый файл?)")
+    if info["duration"] > 0.05:
+        raise ProcessingError(
+            f"Файл выглядит анимированным (duration={info['duration']:.1f}с) — "
+            "обработка картинок не поддерживает анимацию"
+        )
+    preset = IMAGE_QUALITY[cfg["quality"]]
+    vf = build_filter_chain(
+        width=info["width"],
+        height=info["height"],
+        crop=cfg["crop"],
+        zones=cfg["zones"],
+        max_height=preset["max_height"],
+    )
+
+    src_ext = src.suffix.lower()
+    out_ext = src_ext if src_ext in (".jpg", ".png", ".webp") else ".jpg"
+    out = work_dir / f"part_001{out_ext}"
+
+    args: list[str] = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src)]
+    if vf:
+        args += ["-vf", vf]
+    args += ["-frames:v", "1"]
+    if out_ext == ".jpg":
+        args += ["-q:v", str(preset["qscale"])]
+    args += [str(out)]
+
+    await _run(args, timeout=300)
+
+    if not out.is_file() or out.stat().st_size == 0:
+        raise ProcessingError("ffmpeg не создал выходной файл (битый исходник?)")
+    return [out]

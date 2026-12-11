@@ -611,19 +611,31 @@ async def web_local_files_list(
     path: str = "",
     root: str = "",
     sort: str = "name",
+    page: int = 1,
+    per_page: int = 60,
+    hide_sent: str = "1",
     _user: str = Depends(verify_web_user),
 ) -> dict[str, Any]:
-    """JSON: список файлов и поддиректорий с поддержкой сортировки.
+    """JSON: список файлов и поддиректорий (v0.4.74: ПАГИНАЦИЯ).
 
     Параметры:
       path — относительный путь внутри корня
       root — индекс корня (0 = media_dir, 1+ = extra)
       sort — сортировка: name (по умолч.), size, type, modified
+      page — номер страницы (1-based)
+      per_page — файлов на странице (12..120, по умолч. 60)
+      hide_sent — "1" (по умолч.) не отдавать отправленные файлы
 
-    Каждый файл содержит флаг "sent": true, если существует пост со
-    статусом 'sent', чей file_path совпадает с этим файлом. Фильтрация
-    (скрытие) выполняется на клиенте — так тумблер работает без перезапроса,
-    а кнопка «Переместить отправленные» знает актуальное количество.
+    ПАГИНАЦИЯ (фидбек: папка с сотнями видео вешала вкладку — рендерер
+    Chrome умирал с RESULT_CODE_HUNG, сотни <video preload=metadata> грузили
+    метаданные одновременно). Теперь:
+      - фильтр «скрыть отправленные» выполняется НА СЕРВЕРЕ (страницы
+        стабильны, тумблер перезапрашивает список);
+      - файлы нарезаются по страницам, клиенту приходит только текущая;
+      - sent_files — относительные пути ВСЕХ отправленных файлов папки
+        (кнопка «В sent/» не зависит от фильтра/страницы), sent_count — их число;
+      - total/total_pages — для кнопок пагинации.
+    Папки не пагинируются (их обычно немного) — отдаются целиком.
     """
     roots = await _get_allowed_roots()
     if not roots:
@@ -699,6 +711,22 @@ async def web_local_files_list(
         files.sort(key=lambda f: f["name"].lower(), reverse=reverse)
         directories.sort(key=lambda d: d["name"].lower(), reverse=reverse)
 
+    # --- v0.4.74: серверный фильтр + пагинация ---
+    sent_count = sum(1 for f in files if f["sent"])
+    sent_files = [f["relative_path"] for f in files if f["sent"]][:5000]
+    if hide_sent.strip().lower() not in ("0", "false", "no", "off"):
+        files = [f for f in files if not f["sent"]]
+
+    total = len(files)
+    per_page = max(12, min(int(per_page or 60), 120))
+    total_pages = max(1, -(-total // per_page))  # ceil
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        page = 1
+    page = max(1, min(page, total_pages))
+    page_files = files[(page - 1) * per_page: page * per_page]
+
     parent_path = ""
     if path:
         parts = path.rstrip("/").split("/")
@@ -712,7 +740,13 @@ async def web_local_files_list(
         "root": root_idx,
         "roots": roots_info,
         "directories": directories,
-        "files": files,
+        "files": page_files,
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "total_pages": total_pages,
+        "sent_count": sent_count,
+        "sent_files": sent_files,
     }
 
 
@@ -754,8 +788,9 @@ async def web_local_files_add(
     tags = body.get("tags") or []
     as_album = bool(body.get("as_album", False))
     # v0.4.69: «нужна обработка видео» (чекбокс в панели добавления).
-    # По умолчанию ВКЛ: с диска видео уходит в раздел «Обработка видео»
-    # (кроп/замазывание марок), отправка блокируется до обработки.
+    # v0.4.74: флаг применяется и к КАРТИНКАМ — та же страница «Обработка
+    # видео» (замазывание марок/кроп), отправка блокируется до обработки.
+    # По умолчанию ВКЛ: с диска медиа уходит в раздел обработки.
     needs_processing = bool(body.get("needs_processing", True))
 
     # media_group_id для альбома
@@ -800,8 +835,10 @@ async def web_local_files_add(
                 tags=tags,
                 status="pending",
                 media_group_id=media_group_id,
-                needs_processing=(file_type == "video" and needs_processing),
-                processing_status=("pending" if (file_type == "video" and needs_processing) else None),
+                needs_processing=(file_type in ("video", "photo") and needs_processing),
+                processing_status=(
+                    "pending" if (file_type in ("video", "photo") and needs_processing) else None
+                ),
             )
             created_ids.append(post_id)
         except Exception as e:  # noqa: BLE001
@@ -1900,17 +1937,26 @@ async def page_processing_editor(
     request: Request,
     _user: str = Depends(verify_web_user),
 ) -> Any:
-    """Редактор обработки одного видео: кроп (px), замазывание марок (зоны на
-    кадрах), качество, разрез, вопрос про оригинал."""
+    """Редактор обработки одного видео/картинки: кроп (px), замазывание марок
+    (зоны на кадрах), качество, разрез (только видео), вопрос про оригинал.
+
+    v0.4.74: КАРТИНКИ обрабатываются тем же пайплайном — для них «кадр» один
+    (превью файла), разрез скрыт. is_image определяем по file_type/расширению
+    — до скачивания тоже (для постов из ЛС), чтобы редактор открылся.
+    """
+    from app.services.media import video_edit
+
     p = await _get_processing_post(post_id)
+    is_image = (
+        p.get("file_type") == "photo"
+        or (bool(p.get("file_path")) and video_edit.is_image_file(str(p["file_path"])))
+    )
     probe: dict[str, Any] = {}
     frames: list[dict[str, Any]] = []
     ffmpeg_ok = True
     ffmpeg_err = ""
     if p.get("file_path") and Path(str(p["file_path"])).is_file():
         try:
-            from app.services.media import video_edit
-
             probe = await video_edit.probe_video(str(p["file_path"]))
         except Exception as e:  # noqa: BLE001
             ffmpeg_ok = False
@@ -1921,7 +1967,9 @@ async def page_processing_editor(
             "Файла нет на диске — у постов из Telegram он скачивается кнопкой "
             "«Скачать файл для обработки»."
         )
-    if probe.get("duration"):
+    if is_image:
+        frames.append({"idx": 0, "url": f"/web/processing/{post_id}/frame/0"})
+    elif probe.get("duration"):
         for i in range(4):
             frames.append({"idx": i, "url": f"/web/processing/{post_id}/frame/{i}"})
     # Текущий конфиг (после неудачной обработки — восстановим значения)
@@ -1948,6 +1996,7 @@ async def page_processing_editor(
         "queue_name": qname,
         "ffmpeg_ok": ffmpeg_ok,
         "ffmpeg_err": ffmpeg_err,
+        "is_image": is_image,
         "running": _processing_running(post_id),
     }
     return templates.TemplateResponse(request, "pages/processing_editor.html", ctx)
@@ -2075,7 +2124,12 @@ async def web_processing_frame(
     idx: int,
     _user: str = Depends(verify_web_user),
 ) -> Any:
-    """Кадр видео (кэш в data/frames/<post_id>/frame_<idx>.jpg) для редактора зон."""
+    """Кадр видео/превью картинки (кэш в data/frames/<post_id>/frame_<idx>.jpg)
+    для редактора зон.
+
+    v0.4.74: для картинок «кадр» один — уменьшенная копия оригинала
+    (extract_image_preview), idx всегда 0.
+    """
     from fastapi.responses import FileResponse
 
     p = await posts_repo.get_post(post_id)
@@ -2085,15 +2139,22 @@ async def web_processing_frame(
     if not fp or not Path(str(fp)).is_file():
         raise HTTPException(status_code=404, detail="Файл не скачан")
     from app.config.settings import settings
+    from app.services.media import video_edit
 
     cache_dir = Path(settings.data_dir) / "frames" / str(post_id)
     frame = cache_dir / f"frame_{idx}.jpg"
     if not frame.is_file():
-        # Генерируем все 4 сразу (кэш), затем отдаём запрошенный.
         try:
-            from app.services.media import video_edit
-
-            await video_edit.extract_frames(str(fp), cache_dir)
+            if video_edit.is_image_file(str(fp)):
+                # Картинка: один «кадр» — превью оригинала
+                if idx != 0:
+                    raise HTTPException(status_code=404, detail="У картинки только один кадр")
+                await video_edit.extract_image_preview(str(fp), cache_dir)
+            else:
+                # Генерируем все 4 сразу (кэш), затем отдаём запрошенный.
+                await video_edit.extract_frames(str(fp), cache_dir)
+        except HTTPException:
+            raise
         except Exception as e:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=f"Не удалось извлечь кадры: {e}") from e
     if not frame.is_file():

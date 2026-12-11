@@ -358,18 +358,19 @@ async def receive_media(message: Message, user: dict | None = None) -> None:
 
     has_file_unique = bool(media.get("file_unique_id"))
 
-    # v0.4.69: видео из ЛС (не пересылка из канала) — спрашиваем «нужна обработка?».
-    # По умолчанию выкл, но спрашиваем: пост создаётся в режиме awaiting_decision
-    # (не отправляется), пользователь отвечает кнопками. Без ответа 30 минут →
-    # авто-«Нет» (sweep_stale_video_awaiting). Для альбомов не спрашиваем (спам).
-    is_dm_video = (
-        media["file_type"] == "video"
+    # v0.4.69: медиа из ЛС (не пересылка из канала) — спрашиваем «нужна обработка?».
+    # v0.4.74: и для КАРТИНОК — тот же пайплайн замазывания марок/кропа.
+    # Пост создаётся в режиме awaiting_decision (не отправляется), пользователь
+    # отвечает кнопками. Без ответа 30 минут → авто-«Нет»
+    # (sweep_stale_video_awaiting). Для альбомов не спрашиваем (спам).
+    is_dm_media = (
+        media["file_type"] in ("video", "photo")
         and source["source_type"] in ("telegram_direct", "telegram_user")
         and not media_group_id
     )
     needs_processing = False
     processing_status = None
-    if is_dm_video:
+    if is_dm_media:
         from app.repositories import app_settings as app_settings_repo
 
         ask_enabled = str(await app_settings_repo.get("ask_video_processing_dm", "1")) != "0"
@@ -435,14 +436,15 @@ async def receive_media(message: Message, user: dict | None = None) -> None:
         except Exception as e:  # noqa: BLE001
             logger.warning("apply_queue_video_policy(#%s): %s", post_id, e)
 
-    # v0.4.69: вопрос «нужна обработка видео?» для видео из ЛС.
+    # v0.4.69/0.4.74: вопрос «нужна обработка?» для видео/картинок из ЛС.
     if needs_processing and processing_status == "awaiting_decision":
         from app.bot.keyboards import builder as kb
 
+        media_word = "Картинка" if media["file_type"] == "photo" else "Видео"
         await _safe_answer(
             message,
-            "🎬 Видео получено. Нужна обработка (кроп / замазывание марок / сжатие / разрез)?\n"
-            f"Пост #{post_id}. Пока не ответите — видео не отправляется; "
+            f"🖼 {media_word} получено. Нужна обработка (кроп / замазывание марок / сжатие)?\n"
+            f"Пост #{post_id}. Пока не ответите — не отправляется; "
             "без ответа 30 минут уйдёт как есть.",
             reply_markup=kb.ask_video_processing(post_id),
             reply_to_message_id=message.message_id,

@@ -21,6 +21,9 @@ API сервер не отдаёт файлы по HTTP в принципе (м�
 api.telegram.org), поэтому любые URL-варианты давали гарантированный 404
 (посты #2324/#2325). Права: файлы сервера создаются от root (0600/0711) —
 контейнер bot работает от root (docker-compose: user: "0:0").
+
+Обработка КАРТИНОК (v0.4.74): тем же пайплайном — зоны/кроп/качество,
+process_image в video_edit; расширение .mp4 больше не захардкожено.
 """
 from __future__ import annotations
 
@@ -80,7 +83,12 @@ async def _process_job(post_id: int, config: dict[str, Any]) -> None:
         # Чистим остатки прошлой обработки (частичные part_*.mp4)
         if work_dir.exists():
             shutil.rmtree(work_dir, ignore_errors=True)
-        parts = await video_edit.process_video(src, cfg, work_dir=work_dir)
+        # v0.4.74: картинки обрабатываются тем же пайплайном (зоны/кроп);
+        # видео — как раньше. Разрез для картинок не поддерживается.
+        if video_edit.is_image_file(src):
+            parts = await video_edit.process_image(src, cfg, work_dir=work_dir)
+        else:
+            parts = await video_edit.process_video(src, cfg, work_dir=work_dir)
     except video_edit.ProcessingError as e:
         log.error("Обработка #%s: ошибка ffmpeg: %s", post_id, e)
         await posts_repo.mark_processing_failed(post_id, str(e))
@@ -120,6 +128,9 @@ async def _apply_results(
     (или _обработано, если зон замазывания не было) + «_чiизN» для частей 2..N.
     Раньше обработанный файл оставался в data/media/processed_<id>/part_001.mp4 —
     непонятно где и под служебным именем.
+
+    v0.4.74: расширение выхода берётся из самой части (картинки — .jpg/.png/.webp,
+    видео — .mp4); для картинок часть всегда одна (клонов нет).
     """
     post_id = post["id"]
     src_path = Path(src)
@@ -129,18 +140,18 @@ async def _apply_results(
     suffix = "_замазано" if cfg.get("zones") else "_обработано"
     total = len(parts)
 
-    def _target(i: int) -> Path:
+    def _target(i: int, ext: str) -> Path:
         base = f"{src_path.stem}{suffix}" if i == 1 else f"{src_path.stem}{suffix}_ч{i}из{total}"
-        candidate = out_dir / f"{base}.mp4"
+        candidate = out_dir / f"{base}{ext}"
         n = 2
         while candidate.exists():  # коллизия имён — не перезаписываем чужие файлы
-            candidate = out_dir / f"{base}_{n}.mp4"
+            candidate = out_dir / f"{base}_{n}{ext}"
             n += 1
         return candidate
 
     moved: list[Path] = []
     for i, part in enumerate(parts, start=1):
-        target = _target(i)
+        target = _target(i, part.suffix.lower() or ".mp4")
         shutil.move(str(part), str(target))
         moved.append(target)
         log.info("Обработка #%s: результат %d/%d → %s", post_id, i, total, target)
@@ -343,7 +354,10 @@ async def fetch_telegram_video(post_id: int) -> str:
     bot = get_bot()
 
     settings.media_dir.mkdir(parents=True, exist_ok=True)
-    dest = Path(settings.media_dir) / f"tg_{post_id}.mp4"
+    # v0.4.74: у поста-картинки правильное расширение (.jpg) — редактор зон
+    # и ffmpeg опираются на суффикс; видео — как раньше (.mp4).
+    is_image = str(post.get("mime_type") or "").startswith("image/") or post.get("file_type") == "photo"
+    dest = Path(settings.media_dir) / (f"tg_{post_id}.jpg" if is_image else f"tg_{post_id}.mp4")
 
     # Свежий getFile (до 3 попыток): запускает скачивание файла сервером,
     # если тот ещё не на диске, и даёт актуальный file_path.

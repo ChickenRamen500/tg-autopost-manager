@@ -90,6 +90,11 @@
             </div>
         </div>
         <div id="files-list"></div>
+        {# v0.4.74: пагинация — папка с сотнями видео вешала вкладку (RESULT_CODE_HUNG) #}
+        <nav aria-label="Файлы — страницы" class="mt-3">
+            <ul class="pagination pagination-sm justify-content-center flex-wrap mb-0" id="files-pagination"></ul>
+        </nav>
+        <p class="text-muted small mt-1 mb-0 text-center" id="pagination-info"></p>
     </div>
 
     <div id="action-bar" class="sticky-bottom bg-dark text-light p-3 rounded-3 mt-3 d-none">
@@ -107,8 +112,8 @@
             </div>
             <div class="form-check form-switch">
                 <input class="form-check-input" type="checkbox" id="needs-processing" checked>
-                <label class="form-check-label small" for="needs-processing" title="Видео уйдёт в раздел «Обработка видео»: кроп/замазывание марок. Без обработки не отправится.">
-                    Нужна обработка видео
+                <label class="form-check-label small" for="needs-processing" title="Видео и картинки уйдут в раздел «Обработка видео»: кроп/замазывание марок. Без обработки не отправится.">
+                    Нужна обработка (замазать марки)
                 </label>
             </div>
             <button type="button" class="btn btn-sm btn-primary" id="add-to-queue-btn" disabled>
@@ -188,7 +193,24 @@
     let viewMode = "grid";
     let lastData = null;                 // последний ответ /list — для перерендера без перезапроса
     let hideSent = localStorage.getItem("lf_hide_sent") !== "0";  // по умолчанию — скрывать
+    let currentPage = 1;
+    const PER_PAGE = 60;                 // v0.4.74: файлов на странице (остальное — пагинация)
     const selectedFiles = new Set();
+
+    // v0.4.74: ЛЕНИВЫЕ миниатюры видео — <video preload=metadata> грузит
+    // метаданные при появлении в вьюпорте (IntersectionObserver), а не все
+    // сразу. Сотни одновременных запросов-декодеров вешали рендерер Chrome
+    // (RESULT_CODE_HUNG) на больших папках.
+    const thumbObserver = ("IntersectionObserver" in window)
+        ? new IntersectionObserver(function (entries, obs) {
+            for (const en of entries) {
+                if (!en.isIntersecting) continue;
+                const v = en.target;
+                obs.unobserve(v);
+                if (v.dataset.src && !v.src) v.src = v.dataset.src;
+            }
+        }, { rootMargin: "300px 0px" })
+        : null;
 
     const $ = (id) => document.getElementById(id);
     const loading = $("loading");
@@ -258,8 +280,9 @@
         }
     }
 
-    async function navigateTo(path, root) {
+    async function navigateTo(path, root, page) {
         if (root !== undefined) currentRoot = root;
+        if (page !== undefined) currentPage = page;
         currentPath = path;
         selectedFiles.clear();
         updateActionBar();
@@ -268,10 +291,11 @@
         errorMsg.classList.add("d-none");
         emptyFolder.classList.add("d-none");
         try {
-            const r = await fetch(`/web/local_files/list?path=${encodeURIComponent(path)}&root=${currentRoot}&sort=${currentSort}`);
+            const r = await fetch(`/web/local_files/list?path=${encodeURIComponent(path)}&root=${currentRoot}&sort=${currentSort}&page=${currentPage}&per_page=${PER_PAGE}&hide_sent=${hideSent ? "1" : "0"}`);
             if (!r.ok) { const d = await r.json().catch(()=>({})); throw new Error(d.detail || `HTTP ${r.status}`); }
             const data = await r.json();
             lastData = data;
+            currentPage = data.page || currentPage;   // сервер клампит номер страницы
             render(data);
         } catch (e) {
             errorMsg.textContent = "Ошибка: " + e.message;
@@ -308,28 +332,33 @@
             }
         } else { dirsSection.classList.add("d-none"); }
 
-        // Files (с учётом фильтра «скрывать отправленные»)
+        // Files — уже отфильтрованы и нарезаны по страницам НА СЕРВЕРЕ (v0.4.74)
         filesList.innerHTML = "";
-        const visibleFiles = data.files.filter(f => !hideSent || !f.sent);
-        const hiddenSent = data.files.length - visibleFiles.length;
+        const visibleFiles = data.files;
+        const hiddenSent = hideSent ? (data.sent_count || 0) : 0;
 
         // Кнопка «В sent/»: активна, если в текущей папке есть отправленные файлы
-        const sentInDir = data.files.filter(f => f.sent).length;
+        const sentInDir = data.sent_count || 0;
         sentCountEl.textContent = sentInDir;
         moveSentBtn.disabled = sentInDir === 0;
 
         if (visibleFiles.length === 0) {
-            fileCount.textContent = data.files.length === 0 ? "0 файлов" : `${data.files.length} файлов (скрыто: ${hiddenSent})`;
-            if (data.directories.length === 0) {
-                emptyFolderText.textContent = (hiddenSent > 0)
+            fileCount.textContent = data.total === 0
+                ? (sentInDir ? `0 файлов (отправлено: ${sentInDir})` : "0 файлов")
+                : `${data.total} файлов`;
+            if ((data.directories || []).length === 0) {
+                emptyFolderText.textContent = (sentInDir > 0)
                     ? "Все медиа-файлы этой папки уже отправлены и скрыты. Нажмите «В sent/», чтобы переместить их в папку отправленных, или включите показ отправленных."
                     : "Нет медиа-файлов.";
                 emptyFolder.classList.remove("d-none");
-                content.classList.add("d-none");
+                renderPagination(data);
+                content.classList.remove("d-none");
+                filesSectionEl.classList.add("d-none");
                 return;
             }
         } else {
-            fileCount.textContent = `${visibleFiles.length} файлов` + (hiddenSent > 0 ? ` (скрыто: ${hiddenSent})` : "");
+            fileCount.textContent = `${data.total} файлов` + (hiddenSent > 0 ? ` (отправлено в папке: ${hiddenSent})` : "");
+            filesSectionEl.classList.remove("d-none");
         }
 
         if (viewMode === "grid") {
@@ -339,7 +368,54 @@
             filesList.className = "list-group";
             for (const f of visibleFiles) renderListRow(f, data);
         }
+        renderPagination(data);
         content.classList.remove("d-none");
+    }
+
+    // --- v0.4.74: пагинация ---
+    const filesPagination = $("files-pagination");
+    const paginationInfo = $("pagination-info");
+    const filesSectionEl = $("files-section");
+
+    function renderPagination(data) {
+        filesPagination.innerHTML = "";
+        const totalPages = data.total_pages || 1;
+        const page = data.page || 1;
+        if (totalPages <= 1) {
+            paginationInfo.textContent = "";
+            return;
+        }
+        const add = (label, targetPage, opts) => {
+            const li = document.createElement("li");
+            li.className = "page-item" + (opts && opts.active ? " active" : "") + (opts && opts.disabled ? " disabled" : "");
+            if (opts && opts.ellipsis) {
+                li.className = "page-item disabled";
+                li.innerHTML = '<span class="page-link">…</span>';
+            } else {
+                const a = document.createElement("a");
+                a.className = "page-link";
+                a.href = "#";
+                a.textContent = label;
+                a.setAttribute("aria-label", "Страница " + targetPage);
+                a.onclick = (e) => { e.preventDefault(); navigateTo(currentPath, undefined, targetPage); window.scrollTo(0, 0); };
+                li.appendChild(a);
+            }
+            filesPagination.appendChild(li);
+        };
+        add("‹", page - 1, { disabled: page <= 1 });
+        // Окно страниц: первая, …, вокруг текущей, …, последняя
+        const want = [];
+        const push = (p) => { if (p >= 1 && p <= totalPages && !want.includes(p)) want.push(p); };
+        push(1); push(page - 1); push(page); push(page + 1); push(totalPages);
+        want.sort((a, b) => a - b);
+        let prev = 0;
+        for (const p of want) {
+            if (p - prev > 1) add("…", p, { ellipsis: true });
+            add(String(p), p, { active: p === page });
+            prev = p;
+        }
+        add("›", page + 1, { disabled: page >= totalPages });
+        paginationInfo.textContent = `Страница ${page} из ${totalPages} · файлов: ${data.total}`;
     }
 
     function renderGridCard(f, data) {
@@ -363,12 +439,17 @@
             // Реальная миниатюра: <video preload=metadata> показывает первый кадр,
             // не скачивая весь файл (FileResponse поддерживает Range → 206).
             // #t=0.5 — принудительный seek к 0.5с, чтобы кадр гарантированно отрисовался.
+            // v0.4.74: ЛЕНИВАЯ загрузка — src ставится при появлении в вьюпорте
+            // (IntersectionObserver), иначе сотни видео грузят метаданные
+            // одновременно и рендерер Chrome умирает (RESULT_CODE_HUNG).
             const v = document.createElement("video");
-            v.src = `/web/local_files/preview?path=${encodeURIComponent(f.relative_path)}&root=${currentRoot}#t=0.5`;
+            v.dataset.src = `/web/local_files/preview?path=${encodeURIComponent(f.relative_path)}&root=${currentRoot}#t=0.5`;
             v.muted = true; v.preload = "metadata"; v.playsInline = true;
             v.style.cssText = "max-width:100%;max-height:120px;object-fit:contain;background:#222;";
             v.onerror = () => { thumb.innerHTML = '<i class="bi bi-play-circle fs-1 text-primary"></i>'; };
             thumb.appendChild(v);
+            if (thumbObserver) thumbObserver.observe(v);
+            else v.src = v.dataset.src;  // старые браузеры: как раньше
         } else { thumb.innerHTML = '<i class="bi bi-file-earmark fs-1 text-muted"></i>'; }
         card.appendChild(thumb);
 
@@ -474,12 +555,13 @@
         });
         updateActionBar();
     };
-    sortSelect.onchange = () => { currentSort = sortSelect.value; navigateTo(currentPath); };
-    rootSelect.onchange = () => { currentRoot = parseInt(rootSelect.value); navigateTo("", currentRoot); };
+    sortSelect.onchange = () => { currentSort = sortSelect.value; navigateTo(currentPath, undefined, 1); };
+    rootSelect.onchange = () => { currentRoot = parseInt(rootSelect.value); navigateTo("", currentRoot, 1); };
     hideSentToggle.onchange = () => {
         hideSent = hideSentToggle.checked;
         localStorage.setItem("lf_hide_sent", hideSent ? "1" : "0");
-        if (lastData) render(lastData);   // перерендер без перезапроса
+        // v0.4.74: фильтр теперь на СЕРВЕРЕ (страницы стабильны) — перезапрос
+        navigateTo(currentPath, undefined, 1);
     };
 
     // Создание папки в текущей директории
@@ -511,7 +593,9 @@
     // Перемещение отправленных файлов текущей папки в <root>/sent/
     moveSentBtn.onclick = async () => {
         if (!lastData) return;
-        const files = lastData.files.filter(f => f.sent).map(f => f.relative_path);
+        // v0.4.74: sent_files приходит с сервера — ВСЕ отправленные файлы папки,
+        // независимо от фильтра скрытия и текущей страницы.
+        const files = lastData.sent_files || [];
         if (files.length === 0) return;
         if (!confirm(`Переместить ${files.length} отправленных файл(ов) в папку sent/?\nПосты будут перепривязаны на новый путь.`)) return;
         moveSentBtn.disabled = true;
