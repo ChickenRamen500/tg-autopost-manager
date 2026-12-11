@@ -109,27 +109,48 @@ async def is_file_seen_anywhere(file_unique_id: str) -> bool:
     return row is not None
 
 
-async def list_new_posts(subscription_id: int, limit: int = 50) -> list[dict[str, Any]]:
-    """Список новых (status='new') постов подписки — для UI карточек [Назад/Отправить/Пропустить/Далее]."""
+async def list_new_posts(
+    subscription_id: int,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    """Список новых (status='new') постов подписки — для UI карточек и веба.
+
+    v0.4.75: offset — пагинация веб-страницы /gelbooru.
+    """
     db = get_db()
     cur = await db.execute(
         "SELECT * FROM gelbooru_seen_posts WHERE subscription_id = ? AND status = 'new' "
-        "ORDER BY created_at ASC, id ASC LIMIT ?",
-        (subscription_id, limit),
+        "ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?",
+        (subscription_id, limit, max(0, offset)),
     )
     rows = await cur.fetchall()
     await cur.close()
     return [_row_to_seen(r) for r in rows]
 
 
-async def list_new_posts_all(limit: int = 100) -> list[dict[str, Any]]:
-    """Все новые посты по всем подпискам (для общего списка «новые посты Gelbooru»)."""
+async def list_new_posts_all(
+    limit: int = 100,
+    offset: int = 0,
+    subscription_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Все новые посты по всем подпискам (или одной — v0.4.75).
+
+    offset — пагинация веб-страницы /gelbooru.
+    """
     db = get_db()
-    cur = await db.execute(
-        "SELECT * FROM gelbooru_seen_posts WHERE status = 'new' "
-        "ORDER BY created_at ASC, id ASC LIMIT ?",
-        (limit,),
-    )
+    if subscription_id is not None:
+        cur = await db.execute(
+            "SELECT * FROM gelbooru_seen_posts WHERE status = 'new' AND subscription_id = ? "
+            "ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?",
+            (subscription_id, limit, max(0, offset)),
+        )
+    else:
+        cur = await db.execute(
+            "SELECT * FROM gelbooru_seen_posts WHERE status = 'new' "
+            "ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?",
+            (limit, max(0, offset)),
+        )
     rows = await cur.fetchall()
     await cur.close()
     return [_row_to_seen(r) for r in rows]
@@ -151,6 +172,15 @@ async def count_new_posts_all() -> int:
     """Всего новых постов по всем подпискам."""
     db = get_db()
     cur = await db.execute("SELECT COUNT(*) AS c FROM gelbooru_seen_posts WHERE status = 'new'")
+    row = await cur.fetchone()
+    await cur.close()
+    return row["c"] if row else 0
+
+
+async def count_sent_posts_all() -> int:
+    """Всего отправленных seen-постов (для сводки на веб-странице, v0.4.75)."""
+    db = get_db()
+    cur = await db.execute("SELECT COUNT(*) AS c FROM gelbooru_seen_posts WHERE status = 'sent'")
     row = await cur.fetchone()
     await cur.close()
     return row["c"] if row else 0

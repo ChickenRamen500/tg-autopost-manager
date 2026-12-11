@@ -131,7 +131,7 @@
         </div>
 
         <div class="card mb-4">
-            <div class="card-header"><i class="bi bi-file-earmark-arrow-down"></i> {% if is_image %}Качество{% else %}Качество и разрез{% endif %}</div>
+            <div class="card-header"><i class="bi bi-file-earmark-arrow-down"></i> Качество</div>
             <div class="card-body">
                 <label class="form-label small mb-1" for="quality">Качество</label>
                 <select class="form-select form-select-sm mb-3" id="quality">
@@ -139,21 +139,13 @@
                     <option value="medium" {% if config.quality == 'medium' %}selected{% endif %}>Немного пожать (файл ощутимо меньше)</option>
                     <option value="small" {% if config.quality == 'small' %}selected{% endif %}>Сильно пожать (быстрая загрузка)</option>
                 </select>
-                {% if not is_image %}
-                <label class="form-label small mb-1" for="split-minutes">
-                    Разрез видео: длительность одной части (минут, 0 = не резать)
-                </label>
-                <input type="number" min="0" max="600" class="form-control form-control-sm" id="split-minutes"
-                       value="{{ config.split_minutes if config.split_minutes else 0 }}">
-                <div class="small text-muted mt-2" id="vproc-split-hint"></div>
-                {% endif %}
+                {# v0.4.75: «Разрез видео» удалён — бесполезен в прежнем виде #}
             </div>
         </div>
 
         <form method="post" action="/web/processing/{{ post.id }}/process" id="vproc-form">
             <input type="hidden" name="zones" id="zones-json" value='{{ (config.zones if config.zones else []) | tojson }}'>
             <input type="hidden" name="quality" id="quality-hidden" value="{{ config.quality or 'max' }}">
-            <input type="hidden" name="split_minutes" id="split-hidden" value="{{ config.split_minutes or 0 }}">
             <input type="hidden" name="crop_left" id="crop-left-hidden" value="{{ config.crop.left if config.crop else 0 }}">
             <input type="hidden" name="crop_right" id="crop-right-hidden" value="{{ config.crop.right if config.crop else 0 }}">
             <input type="hidden" name="crop_top" id="crop-top-hidden" value="{{ config.crop.top if config.crop else 0 }}">
@@ -163,6 +155,14 @@
                     <i class="bi bi-play-fill"></i> {% if running %}Обработка идёт…{% else %}Обработать{% endif %}
                 </button>
                 <a href="/processing" class="btn btn-outline-secondary">Назад</a>
+            </div>
+            {# v0.4.75: живой прогресс обработки (полоса + «N из M кадров») #}
+            <div id="vproc-progress-block" class="mt-3" {% if not running %}style="display:none"{% endif %}>
+                <div class="progress" role="progressbar" aria-label="Прогресс обработки"
+                     aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="vproc-progress-aria">
+                    <div class="progress-bar progress-bar-striped progress-bar-animated" id="vproc-progress-bar" style="width:0%"></div>
+                </div>
+                <div class="small text-muted mt-1" id="vproc-progress-text">Старт…</div>
             </div>
         </form>
         {% if post.pstatus in ('pending', 'awaiting_decision', 'failed') %}
@@ -400,28 +400,7 @@
         el.addEventListener("input", updateCropInfo);
     });
 
-    // --- Разрез: подсказка (v0.4.74: для картинок поля split нет — гвард) ---
-    var splitInput = document.getElementById("split-minutes");
-    var splitHint = document.getElementById("vproc-split-hint");
-    var splitHidden = document.getElementById("split-hidden");
-    function updateSplitHint() {
-        if (!splitInput) {
-            // Картинка: разрез неприменим — всегда 0, чтобы сервер получил 0
-            if (splitHidden) splitHidden.value = "0";
-            if (splitHint) splitHint.textContent = "";
-            return;
-        }
-        var mins = parseInt(splitInput.value || 0, 10) || 0;
-        splitHidden.value = String(mins);
-        if (mins > 0 && probeDur > 0) {
-            var parts = Math.ceil(probeDur / 60 / mins);
-            splitHint.textContent = "Видео ~" + Math.round(probeDur / 60) + " мин → " + parts + " часть(ей) по ≤" + mins + " мин.";
-        } else {
-            splitHint.textContent = "";
-        }
-    }
-    if (splitInput) splitInput.addEventListener("input", updateSplitHint);
-    updateSplitHint();
+    // --- v0.4.75: поле split_minutes не отправляется (фича removed из UI) ---
 
     // --- Синхронизация скрытых полей перед отправкой ---
     function syncHiddenFields() {
@@ -445,7 +424,7 @@
     }
     runBtn.addEventListener("click", function () {
         if (zones.length === 0 && !hasCrop()) {
-            if (!confirm("Ни кропа, ни зон замазывания не задано. Продолжить (изменится только качество/разрез)?")) return;
+            if (!confirm("Ни кропа, ни зон замазывания не задано. Продолжить (изменится только качество)?")) return;
         }
         var m = ensureModal();
         if (m) { m.show(); return; }
@@ -474,16 +453,56 @@
         btn.addEventListener("click", function () { submitRun(btn.dataset.keep); });
     });
 
-    // --- Поллинг статуса (когда обработка идёт) ---
+    // --- Поллинг статуса + живой прогресс (v0.4.75) ---
+    var PHASES = {
+        "ffmpeg": "Кодирование видео",
+        "saving": "Сохранение результата",
+        "archiving": "Архивация"
+    };
+    var progressBlock = document.getElementById("vproc-progress-block");
+    var progressBar = document.getElementById("vproc-progress-bar");
+    var progressText = document.getElementById("vproc-progress-text");
+    var progressAria = document.getElementById("vproc-progress-aria");
+
+    function fmtProgress(info) {
+        var phase = PHASES[info.phase] || info.phase || "Обработка";
+        var bits = [phase];
+        if (info.frame && info.total_frames) {
+            bits.push("обработано " + info.frame.toLocaleString("ru-RU") + " из " +
+                info.total_frames.toLocaleString("ru-RU") + " кадров");
+        }
+        if (typeof info.percent === "number") {
+            bits.push(info.percent.toFixed(1) + "%");
+        }
+        if (info.fps) {
+            bits.push(info.fps + " fps");
+        }
+        if (info.out_time && info.total_duration) {
+            bits.push(Math.round(info.out_time) + " из " + Math.round(info.total_duration) + " сек");
+        }
+        return bits.join(" · ");
+    }
+
+    function renderProgress(info) {
+        if (progressBlock) progressBlock.style.display = "";
+        if (progressBar) progressBar.style.width = (info.percent || 3) + "%";
+        if (progressAria) progressAria.setAttribute("aria-valuenow", String(info.percent || 0));
+        if (progressText) progressText.textContent = fmtProgress(info);
+    }
+
     var running = {{ "true" if running or post.pstatus == "processing" else "false" }};
     if (running) {
+        renderProgress({ phase: "ffmpeg" });
         setInterval(function () {
             fetch("/web/processing/" + postId + "/status").then(function (r) { return r.json(); }).then(function (s) {
+                if (s.progress) {
+                    renderProgress(s.progress);
+                }
                 if (s.status === "processed" || s.status === "failed") {
                     location.reload();
                 }
             }).catch(function () {});
-        }, 3000);
+        }, 1000);
     }
 
     // --- Кнопка скачивания из ТГ (спиннер на время запроса) ---

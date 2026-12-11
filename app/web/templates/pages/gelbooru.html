@@ -1,0 +1,306 @@
+{% extends "base.html" %}
+{% from "macros.html" import pagination_nav %}
+
+{% block title %}Gelbooru — TG Media Queue Bot{% endblock %}
+
+{% block extra_head %}
+<style>
+    .tgq-gb-thumb { height: 190px; background: var(--bs-tertiary-bg); overflow: hidden;
+                    display: flex; align-items: center; justify-content: center; }
+    .tgq-gb-thumb img { width: 100%; height: 100%; object-fit: cover; }
+    .tgq-gb-tags { font-size: .72rem; line-height: 1.25; max-height: 3.9em; overflow: hidden; }
+    .tgq-gb-code { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+    <h1 class="h3 mb-0"><i class="bi bi-cloud-download"></i> Gelbooru</h1>
+    <div>
+        <span class="badge text-bg-warning">{{ new_total }} новых</span>
+        <span class="badge text-bg-success ms-1">{{ sent_total }} отправлено</span>
+    </div>
+</div>
+<p class="text-muted small mb-3">
+    Дубликат раздела из бота (/menu → Gelbooru): подписки автоматически опрашиваются worker'ом,
+    новые посты попадают сюда для ручного разбора — отправить в очередь или пропустить.
+</p>
+
+{% if msg %}
+<div class="alert alert-info py-2 small alert-dismissible">
+    {{ msg }}
+    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Закрыть"></button>
+</div>
+{% endif %}
+
+<ul class="nav nav-tabs mb-3" id="gb-tabs" role="tablist">
+    <li class="nav-item">
+        <a class="nav-link {% if tab == 'new' %}active{% endif %}" href="/gelbooru?tab=new">
+            <i class="bi bi-images"></i> Новые посты
+            {% if new_total %}<span class="badge text-bg-warning ms-1">{{ new_total }}</span>{% endif %}
+        </a>
+    </li>
+    <li class="nav-item">
+        <a class="nav-link {% if tab == 'subs' %}active{% endif %}" href="/gelbooru?tab=subs">
+            <i class="bi bi-list-check"></i> Подписки
+        </a>
+    </li>
+    <li class="nav-item">
+        <a class="nav-link {% if tab == 'blacklist' %}active{% endif %}" href="/gelbooru?tab=blacklist">
+            <i class="bi bi-slash-circle"></i> Blacklist
+        </a>
+    </li>
+</ul>
+
+{# ============================= TAB: новые посты ============================= #}
+{% if tab == 'new' %}
+{% if sub_id %}
+<div class="alert alert-light border py-2 small">
+    Показаны посты подписки #{{ sub_id }}.
+    <a href="/gelbooru?tab=new">Показать по всем подпискам</a>.
+</div>
+{% endif %}
+
+{% if seen %}
+<div class="row g-3">
+    {% for s in seen %}
+    <div class="col-6 col-md-4 col-xl-3">
+        <div class="card h-100">
+            <div class="tgq-gb-thumb">
+                <img src="/web/gelbooru/preview?seen_id={{ s.id }}" alt="Превью поста Gelbooru #{{ s.post_id }}"
+                     loading="lazy"
+                     onerror="this.onerror=null;this.replaceWith(Object.assign(document.createElement('i'),{className:'bi bi-image text-secondary fs-1'}));">
+            </div>
+            <div class="card-body p-2 d-flex flex-column">
+                <div class="d-flex justify-content-between align-items-center mb-1">
+                    <a class="small text-decoration-none" target="_blank" rel="noopener"
+                       href="https://gelbooru.com/index.php?page=post&amp;s=view&amp;id={{ s.post_id }}"
+                       title="Открыть пост на Gelbooru">
+                        <i class="bi bi-box-arrow-up-right"></i> #{{ s.post_id }}
+                    </a>
+                    {% if s.rating == 'safe' %}
+                    <span class="badge bg-success">safe</span>
+                    {% elif s.rating == 'questionable' %}
+                    <span class="badge bg-warning text-dark">quest.</span>
+                    {% elif s.rating == 'explicit' %}
+                    <span class="badge bg-danger">explicit</span>
+                    {% else %}
+                    <span class="badge bg-secondary">{{ s.rating or '—' }}</span>
+                    {% endif %}
+                </div>
+                <div class="small text-muted">Подписка <a href="/gelbooru?tab=new&amp;sub_id={{ s.subscription_id }}">#{{ s.subscription_id }}</a></div>
+                {% if s.tags %}
+                <div class="tgq-gb-tags text-muted mt-1" title="{{ s.tags | join(', ') }}">{{ s.tags[:12] | join(', ') }}{% if s.tags | length > 12 %} +{{ s.tags | length - 12 }}{% endif %}</div>
+                {% endif %}
+                <div class="d-flex gap-1 mt-auto pt-2">
+                    <form method="post" action="/web/gelbooru/seen/{{ s.id }}/send" class="d-flex gap-1 flex-grow-1">
+                        <select name="queue_id" class="form-select form-select-sm" aria-label="Куда отправить">
+                            <option value="0">Входящие</option>
+                            {% for q in queues %}
+                            <option value="{{ q.id }}">{{ q.name }}</option>
+                            {% endfor %}
+                        </select>
+                        <button type="submit" class="btn btn-sm btn-primary flex-shrink-0" title="Отправить в очередь (worker скачает файл)">
+                            <i class="bi bi-send"></i>
+                        </button>
+                    </form>
+                    <form method="post" action="/web/gelbooru/seen/{{ s.id }}/skip" class="flex-shrink-0">
+                        <button type="submit" class="btn btn-sm btn-outline-secondary" title="Пропустить пост">
+                            <i class="bi bi-skip-forward"></i>
+                        </button>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+{{ pagination_nav(page, pages, '/gelbooru', 'tab=new' ~ ('&sub_id=' ~ sub_id if sub_id else '') ~ '&') }}
+{% else %}
+<div class="alert alert-light border">Новых постов нет — подпишитесь на теги во вкладке «Подписки», worker проверит их сам.</div>
+{% endif %}
+{% endif %}
+
+{# ============================= TAB: подписки ============================= #}
+{% if tab == 'subs' %}
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-plus-circle"></i> Добавить подписку</div>
+    <div class="card-body">
+        <form method="post" action="/web/gelbooru/subs/create" class="row g-2 align-items-end">
+            <div class="col-12 col-md-6">
+                <label class="form-label small mb-1" for="gb-tags">Теги через пробел (с минусом — исключить)</label>
+                <input type="text" class="form-control form-control-sm" id="gb-tags" name="tags"
+                       placeholder="1girl solo blue_hair -1boy" required>
+            </div>
+            <div class="col-6 col-md-2">
+                <label class="form-label small mb-1" for="gb-check-h">Проверка, ч</label>
+                <input type="number" min="1" max="168" class="form-control form-control-sm" id="gb-check-h"
+                       name="check_interval_hours" value="6">
+            </div>
+            <div class="col-6 col-md-2">
+                <label class="form-label small mb-1" for="gb-notify-m">Уведомления, мин</label>
+                <input type="number" min="0" max="1440" class="form-control form-control-sm" id="gb-notify-m"
+                       name="notify_interval_minutes" value="60">
+            </div>
+            <div class="col-12 col-md-2">
+                <button type="submit" class="btn btn-sm btn-primary w-100"><i class="bi bi-plus-lg"></i> Создать</button>
+            </div>
+            <div class="col-12"><div class="small text-muted">Глобальные blacklist-теги добавляются к запросу автоматически.</div></div>
+        </form>
+    </div>
+</div>
+
+{% if subs %}
+<div class="card">
+    <div class="card-body p-0">
+        <div class="table-responsive">
+            <table class="table table-hover mb-0 align-middle">
+                <thead class="table-light">
+                    <tr>
+                        <th>#</th>
+                        <th>Теги</th>
+                        <th>Проверка</th>
+                        <th>Уведомл.</th>
+                        <th>Очередь по умолчанию</th>
+                        <th>Новые</th>
+                        <th>Последняя проверка</th>
+                        <th>Статус</th>
+                        <th class="text-end">Действия</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for s in subs %}
+                    <tr>
+                        <td><strong>{{ s.id }}</strong></td>
+                        <td><code class="tgq-gb-code" title="{{ s.tags | join(' ') }}">{{ s.tags | join(' ') }}</code></td>
+                        <td>
+                            <input form="gb-edit-{{ s.id }}" type="number" min="1" max="168"
+                                   class="form-control form-control-sm" style="width:5.2rem"
+                                   name="check_interval_hours" value="{{ s.check_interval_hours }}" aria-label="Интервал проверки, ч">
+                        </td>
+                        <td>
+                            <input form="gb-edit-{{ s.id }}" type="number" min="0" max="1440"
+                                   class="form-control form-control-sm" style="width:5.2rem"
+                                   name="notify_interval_minutes" value="{{ s.notify_interval_minutes }}" aria-label="Интервал уведомлений, мин">
+                        </td>
+                        <td>
+                            <select form="gb-edit-{{ s.id }}" class="form-select form-select-sm" name="default_queue_id"
+                                    aria-label="Очередь по умолчанию">
+                                <option value="0" {% if not s.default_queue_id %}selected{% endif %}>спрашивать</option>
+                                {% for q in queues %}
+                                <option value="{{ q.id }}" {% if s.default_queue_id == q.id %}selected{% endif %}>{{ q.name }}</option>
+                                {% endfor %}
+                            </select>
+                        </td>
+                        <td>
+                            {% if s.new_count %}
+                            <a class="badge text-bg-warning text-decoration-none"
+                               href="/gelbooru?tab=new&amp;sub_id={{ s.id }}">{{ s.new_count }}</a>
+                            {% else %}
+                            <span class="badge text-bg-light border">0</span>
+                            {% endif %}
+                        </td>
+                        <td class="small text-muted">{{ s.last_checked_at or 'никогда' }}</td>
+                        <td>
+                            {% if s.is_active %}
+                            <span class="badge text-bg-success">активна</span>
+                            {% else %}
+                            <span class="badge text-bg-secondary">выключена</span>
+                            {% endif %}
+                        </td>
+                        <td class="text-end">
+                            <div class="d-flex gap-1 justify-content-end flex-wrap">
+                                <button form="gb-edit-{{ s.id }}" type="submit" class="btn btn-sm btn-outline-primary" title="Сохранить интервалы и очередь">
+                                    <i class="bi bi-save"></i>
+                                </button>
+                                <a class="btn btn-sm btn-outline-primary" href="/gelbooru?tab=new&amp;sub_id={{ s.id }}" title="Новые посты подписки">
+                                    <i class="bi bi-images"></i>
+                                </a>
+                                <button form="gb-check-{{ s.id }}" type="submit" class="btn btn-sm btn-outline-success" title="Проверить сейчас">
+                                    <i class="bi bi-arrow-repeat"></i>
+                                </button>
+                                <button form="gb-toggle-{{ s.id }}" type="submit" class="btn btn-sm btn-outline-secondary"
+                                        title="{% if s.is_active %}Выключить{% else %}Включить{% endif %}">
+                                    <i class="bi bi-power"></i>
+                                </button>
+                                <button form="gb-del-{{ s.id }}" type="submit" class="btn btn-sm btn-outline-danger"
+                                        title="Удалить подписку"
+                                        onclick="return confirm('Удалить подписку #{{ s.id }} ({{ s.tags | join(' ') }})?')">
+                                    <i class="bi bi-trash"></i>
+                                </button>
+                            </div>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{# Формы действий подписок (inputs в таблице ссылаются на них через form="") #}
+<div hidden aria-hidden="true">
+    {% for s in subs %}
+    <form id="gb-edit-{{ s.id }}" method="post" action="/web/gelbooru/subs/{{ s.id }}/edit"></form>
+    <form id="gb-check-{{ s.id }}" method="post" action="/web/gelbooru/subs/{{ s.id }}/check"></form>
+    <form id="gb-toggle-{{ s.id }}" method="post" action="/web/gelbooru/subs/{{ s.id }}/toggle"></form>
+    <form id="gb-del-{{ s.id }}" method="post" action="/web/gelbooru/subs/{{ s.id }}/delete"></form>
+    {% endfor %}
+</div>
+{% else %}
+<div class="alert alert-light border">Подписок пока нет — добавьте первую формой выше.</div>
+{% endif %}
+{% endif %}
+
+{# ============================= TAB: blacklist ============================= #}
+{% if tab == 'blacklist' %}
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-plus-circle"></i> Добавить тег в blacklist</div>
+    <div class="card-body">
+        <form method="post" action="/web/gelbooru/blacklist/add" class="row g-2 align-items-end">
+            <div class="col-12 col-md-8 col-lg-6">
+                <label class="form-label small mb-1" for="gb-bl-tag">Тег (без минуса)</label>
+                <input type="text" class="form-control form-control-sm" id="gb-bl-tag" name="tag"
+                       placeholder="rating_explicit" required>
+            </div>
+            <div class="col-12 col-md-4 col-lg-3">
+                <button type="submit" class="btn btn-sm btn-primary w-100"><i class="bi bi-plus-lg"></i> Добавить</button>
+            </div>
+            <div class="col-12">
+                <div class="small text-muted">Тег исключается из ВСЕХ подписок (добавляется как <code>-тег</code> к каждому запросу).</div>
+            </div>
+        </form>
+    </div>
+</div>
+
+{% if blacklist %}
+<div class="card">
+    <div class="card-body p-0">
+        <div class="table-responsive">
+            <table class="table table-hover mb-0 align-middle">
+                <thead class="table-light">
+                    <tr><th>Тег</th><th class="text-end">Действия</th></tr>
+                </thead>
+                <tbody>
+                    {% for t in blacklist %}
+                    <tr>
+                        <td><code>-{{ t }}</code></td>
+                        <td class="text-end">
+                            <form method="post" action="/web/gelbooru/blacklist/remove" class="d-inline">
+                                <input type="hidden" name="tag" value="{{ t }}">
+                                <button type="submit" class="btn btn-sm btn-outline-danger" title="Убрать из blacklist">
+                                    <i class="bi bi-trash"></i>
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% else %}
+<div class="alert alert-light border">Blacklist пуст.</div>
+{% endif %}
+{% endif %}
+{% endblock %}

@@ -43,10 +43,58 @@ log = logging.getLogger("media.processing")
 # Активные задачи обработки (post_id → Task) — защита от двойного запуска.
 _running: dict[int, asyncio.Task] = {}
 
+# v0.4.75: фаза активной задачи для UI (ffmpeg → сохранение → архивация).
+_phases: dict[int, str] = {}
+
 
 def is_running(post_id: int) -> bool:
     task = _running.get(post_id)
     return task is not None and not task.done()
+
+
+def _cleanup_job(post_id: int, _task: asyncio.Task) -> None:
+    """Коллбэк завершения задачи: чистим реестры (v0.4.75 — и прогресс ffmpeg)."""
+    _running.pop(post_id, None)
+    _phases.pop(post_id, None)
+    try:
+        from app.services.media import video_edit
+
+        video_edit.clear_ffmpeg_progress(post_id)
+    except Exception:  # noqa: BLE001 — чистка не критична
+        pass
+
+
+def get_progress(post_id: int) -> dict[str, Any] | None:
+    """Прогресс обработки поста для UI-поллинга: фаза + статистика ffmpeg.
+
+    None — задачи нет (не запущена или уже завершена; терминальный статус
+    читается из БД через web_processing_status).
+    """
+    if not is_running(post_id):
+        return None
+    phase = _phases.get(post_id, "processing")
+    try:
+        from app.services.media import video_edit
+
+        stats = video_edit.get_ffmpeg_progress(post_id)
+    except Exception:  # noqa: BLE001
+        stats = None
+    out: dict[str, Any] = {"phase": phase}
+    if stats:
+        out.update(stats)
+    return out
+
+
+def running_progress() -> list[dict[str, Any]]:
+    """Прогресс ВСЕХ активных задач (для списка «Обработка видео»)."""
+    out: list[dict[str, Any]] = []
+    for post_id, task in list(_running.items()):
+        if task.done():
+            continue
+        info = get_progress(post_id) or {"phase": "processing"}
+        info["post_id"] = post_id
+        out.append(info)
+    return out
 
 
 def start_processing_job(post_id: int, config: dict[str, Any], keep_original: bool) -> bool:
@@ -55,9 +103,17 @@ def start_processing_job(post_id: int, config: dict[str, Any], keep_original: bo
         return False
     cfg = dict(config)
     cfg["keep_original"] = keep_original
+    # Чистим возможные остатки прошлой записи прогресса
+    try:
+        from app.services.media import video_edit
+
+        video_edit.clear_ffmpeg_progress(post_id)
+    except Exception:  # noqa: BLE001
+        pass
+    _phases[post_id] = "ffmpeg"
     task = asyncio.create_task(_process_job(post_id, cfg), name=f"vproc-{post_id}")
     _running[post_id] = task
-    task.add_done_callback(lambda _t: _running.pop(post_id, None))
+    task.add_done_callback(lambda _t, _pid=post_id: _cleanup_job(_pid, _t))
     return True
 
 
@@ -85,10 +141,12 @@ async def _process_job(post_id: int, config: dict[str, Any]) -> None:
             shutil.rmtree(work_dir, ignore_errors=True)
         # v0.4.74: картинки обрабатываются тем же пайплайном (зоны/кроп);
         # видео — как раньше. Разрез для картинок не поддерживается.
+        # v0.4.75: progress_key=post_id — полоса прогресса ffmpeg в UI
+        # (для картинок не трекается — они обрабатываются мгновенно).
         if video_edit.is_image_file(src):
-            parts = await video_edit.process_image(src, cfg, work_dir=work_dir)
+            parts = await video_edit.process_image(src, cfg, work_dir=work_dir, progress_key=post_id)
         else:
-            parts = await video_edit.process_video(src, cfg, work_dir=work_dir)
+            parts = await video_edit.process_video(src, cfg, work_dir=work_dir, progress_key=post_id)
     except video_edit.ProcessingError as e:
         log.error("Обработка #%s: ошибка ffmpeg: %s", post_id, e)
         await posts_repo.mark_processing_failed(post_id, str(e))
@@ -99,6 +157,7 @@ async def _process_job(post_id: int, config: dict[str, Any]) -> None:
         return
 
     try:
+        _phases[post_id] = "saving"
         await _apply_results(post, src, parts, cfg, work_dir=work_dir)
     except Exception as e:  # noqa: BLE001
         log.exception("Обработка #%s: ошибка применения результатов", post_id)
@@ -109,6 +168,7 @@ async def _process_job(post_id: int, config: dict[str, Any]) -> None:
 
     # v0.4.72: архивация ПОСЛЕ обработки — в служебный канал уходит
     # ОБРАБОТАННЫЙ файл, а не оригинал (см. services/archive.py).
+    _phases[post_id] = "archiving"
     try:
         from app.services.archive import archive_post_after_processing
 

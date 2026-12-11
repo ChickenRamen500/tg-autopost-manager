@@ -41,6 +41,21 @@ FFMPEG_TIMEOUT_SECONDS = 3600  # 1 час — большие видео + re-enc
 FRAME_POSITIONS = (0.10, 0.35, 0.65, 0.90)  # 4 кадра: начало-середина-конец
 DEFAULT_FRAME_WIDTH = 640  # ширина JPG-кадра для редактора
 
+# v0.4.75: прогресс ffmpeg для UI («обработано N из M кадров», полоса).
+# Ключ — post_id. Обновляется фоновым чтением -progress pipe:1 (см. _run).
+_FFMPEG_PROGRESS: dict[int, dict[str, Any]] = {}
+
+
+def get_ffmpeg_progress(post_id: int) -> dict[str, Any] | None:
+    """Текущий прогресс ffmpeg-задачи поста: frame/total_frames/percent/fps…"""
+    return _FFMPEG_PROGRESS.get(post_id)
+
+
+def clear_ffmpeg_progress(post_id: int) -> None:
+    """Убирает запись прогресса (вызывается при старте новой задачи и по завершении)."""
+    _FFMPEG_PROGRESS.pop(post_id, None)
+
+
 # v0.4.74: картинки обрабатываются тем же пайплайном (кроп/замазывание зон).
 # Анимированные webp/gif сюда НЕ входят: у них есть длительность → их обрабатывает
 # видео-пайплайн (extract_frames/process_video), как раньше.
@@ -60,27 +75,114 @@ def ffmpeg_available() -> bool:
     return shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
 
 
-async def _run(cmd: list[str], *, timeout: int) -> str:
-    """Запускает команду, возвращает stderr при успехе; бросает ProcessingError."""
+async def _drain_progress(
+    proc: asyncio.subprocess.Process,
+    post_id: int,
+    total_duration: float | None,
+    total_frames: int | None,
+) -> None:
+    """Читает key=value строки `ffmpeg -progress pipe:1` и публикует статистику.
+
+    ffmpeg периодически пишет блоки вида:
+        frame=123\n fps=45.6\n out_time_us=4920000\n total_size=…\n progress=continue|end
+    out_time_us — микросекунды ЗАПИСАННОГО выхода: по ним считаем процент от
+    длительности (кадры у нас не у всех кодеков идут равномерно). Читаем до
+    EOF — цикл живёт ровно столько, сколько живёт ffmpeg.
+    """
+    assert proc.stdout is not None
+    while True:
+        raw = await proc.stdout.readline()
+        if not raw:
+            break
+        line = raw.decode("utf-8", "replace").strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        entry = _FFMPEG_PROGRESS.setdefault(post_id, {})
+        if total_frames:
+            entry["total_frames"] = total_frames
+        if total_duration:
+            entry["total_duration"] = round(total_duration, 1)
+        try:
+            if key == "frame":
+                entry["frame"] = int(value)
+            elif key == "fps":
+                entry["fps"] = round(float(value), 1)
+            elif key == "out_time_us" and value not in ("", "N/A"):
+                t = int(value) / 1_000_000
+                entry["out_time"] = round(t, 1)
+                if total_duration:
+                    entry["percent"] = min(100.0, round(t / total_duration * 100, 1))
+            elif key == "progress" and value == "end":
+                entry["percent"] = 100.0
+        except (ValueError, TypeError):
+            continue
+
+
+async def _run(
+    cmd: list[str],
+    *,
+    timeout: int,
+    progress_key: int | None = None,
+    total_duration: float | None = None,
+    total_frames: int | None = None,
+) -> str:
+    """Запускает команду, возвращает stderr при успехе; бросает ProcessingError.
+
+    v0.4.75: progress_key (post_id) — добавить `ffmpeg -progress pipe:1` и
+    публиковать статистику в _FFMPEG_PROGRESS (полоса прогресса в UI).
+    stdout при этом PIPE и читается фоном (_drain_progress) — иначе ffmpeg
+    заблокировался бы на полном pipe-буфере.
+    """
+    full_cmd = [*cmd, "-progress", "pipe:1"] if progress_key is not None else list(cmd)
     try:
         proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.DEVNULL,
+            *full_cmd,
+            stdout=asyncio.subprocess.PIPE if progress_key is not None else asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
     except OSError as e:
-        raise ProcessingError(f"Не удалось запустить {cmd[0]}: {e}") from e
+        raise ProcessingError(f"Не удалось запустить {full_cmd[0]}: {e}") from e
+
+    # stderr читаем параллельным таском — pipe-буфер не резиновый
+    async def _read_stderr() -> bytes:
+        assert proc.stderr is not None
+        return await proc.stderr.read()
+
+    stderr_task = asyncio.create_task(_read_stderr())
+    progress_task = (
+        asyncio.create_task(_drain_progress(proc, progress_key, total_duration, total_frames))
+        if progress_key is not None
+        else None
+    )
     try:
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        await asyncio.wait_for(proc.wait(), timeout=timeout)
     except TimeoutError as e:
         try:
             proc.kill()
         except ProcessLookupError:
             pass
-        raise ProcessingError(f"{cmd[0]} превысил таймаут {timeout} сек") from e
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=10)
+        except TimeoutError:
+            pass
+        # Забираем хвосты читателей (трубы закрылись после kill) — иначе warning'и
+        for t in [stderr_task, *([progress_task] if progress_task else [])]:
+            try:
+                await asyncio.wait_for(t, timeout=5)
+            except (TimeoutError, asyncio.CancelledError):  # noqa: PERF203
+                t.cancel()
+        raise ProcessingError(f"{full_cmd[0]} превысил таймаут {timeout} сек") from e
+
+    stderr = await stderr_task
+    if progress_task is not None:
+        try:
+            await progress_task
+        except Exception as e:  # noqa: BLE001 — прогресс не критичен
+            log.debug("progress reader #%s упал: %s", progress_key, e)
     err = (stderr or b"").decode("utf-8", "replace")
     if proc.returncode != 0:
-        raise ProcessingError(f"{cmd[0]} завершился с кодом {proc.returncode}: {err.strip()[-800:]}")
+        raise ProcessingError(f"{full_cmd[0]} завершился с кодом {proc.returncode}: {err.strip()[-800:]}")
     return err
 
 
@@ -109,10 +211,30 @@ async def probe_video(path: str | Path) -> dict[str, Any]:
         data = json.loads(out.decode("utf-8", "replace"))
         video_stream = next(s for s in data["streams"] if s.get("codec_type") == "video")
         duration = float(data["format"].get("duration") or video_stream.get("duration") or 0)
+        # v0.4.75: fps — для «обработано N из M кадров» (avg_frame_rate: "30000/1001")
+        rate_raw = str(
+            video_stream.get("avg_frame_rate")
+            or video_stream.get("r_frame_rate")
+            or "0/1"
+        )
+        fps = 0.0
+        if "/" in rate_raw:
+            num, _, den = rate_raw.partition("/")
+            try:
+                den_f = float(den)
+                fps = float(num) / den_f if den_f else 0.0
+            except ValueError:
+                fps = 0.0
+        else:
+            try:
+                fps = float(rate_raw)
+            except ValueError:
+                fps = 0.0
         return {
             "duration": max(duration, 0.0),
             "width": int(video_stream.get("width") or 0),
             "height": int(video_stream.get("height") or 0),
+            "fps": round(fps, 2),
         }
     except (KeyError, StopIteration, ValueError, TypeError) as e:
         raise ProcessingError(f"Не удалось разобрать метаданные видео: {e}") from e
@@ -396,6 +518,7 @@ async def process_video(
     config: dict[str, Any],
     *,
     work_dir: str | Path,
+    progress_key: int | None = None,
 ) -> list[Path]:
     """Обрабатывает видео по конфигу. Возвращает список выходных файлов (части).
 
@@ -403,6 +526,8 @@ async def process_video(
     - Иначе → re-encode через libx264 (фильтры: замазывание → кроп → downscale).
     - split_minutes > 0 → сегментный вывод из N частей.
     Оригинал НЕ трогается — решение о удалении принимает вызывающий код.
+
+    v0.4.75: progress_key (post_id) — публикация прогресса ffmpeg для UI.
     """
     src = Path(src)
     if not src.is_file():
@@ -423,6 +548,13 @@ async def process_video(
     needs_encode = vf is not None or cfg["quality"] != "max"
     out_pattern = work_dir / "part_%03d.mp4"
 
+    # v0.4.75: длительность/fps → процент и «N из M кадров» в UI.
+    # stream copy без фильтров тоже репортит out_time — прогресс будет и там.
+    total_duration = info["duration"] or None
+    total_frames = None
+    if total_duration and info.get("fps"):
+        total_frames = max(1, int(round(total_duration * info["fps"])))
+
     args: list[str] = ["-i", str(src)]
     if vf:
         args += ["-vf", vf, "-map", "0:v:0", "-map", "0:a?"]
@@ -439,7 +571,13 @@ async def process_video(
         args += ["-f", "segment", "-segment_time", str(split_sec), "-reset_timestamps", "1"]
     args += ["-y", str(out_pattern)]
 
-    await _run(["ffmpeg", "-hide_banner", "-loglevel", "error", *args], timeout=FFMPEG_TIMEOUT_SECONDS)
+    await _run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", *args],
+        timeout=FFMPEG_TIMEOUT_SECONDS,
+        progress_key=progress_key,
+        total_duration=total_duration,
+        total_frames=total_frames,
+    )
 
     outs = sorted(work_dir.glob("part_*.mp4"))
     if not outs:
@@ -455,6 +593,7 @@ async def process_image(
     config: dict[str, Any],
     *,
     work_dir: str | Path,
+    progress_key: int | None = None,
 ) -> list[Path]:
     """Обрабатывает КАРТИНКУ по конфигу (v0.4.74). Возвращает [выходной файл].
 
@@ -464,6 +603,8 @@ async def process_image(
     надёжнее). Зоны и кроп — общий build_filter_chain; качество —
     IMAGE_QUALITY (JPEG qscale + downscale по max_height).
     Оригинал НЕ трогается — решение о удалении принимает вызывающий код.
+    v0.4.75: progress_key принимается для совместимости, но картинки
+    обрабатываются мгновенно — прогресс не трекается.
     """
     src = Path(src)
     if not src.is_file():

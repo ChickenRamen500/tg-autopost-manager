@@ -15,9 +15,9 @@
 </div>
 
 <p class="text-muted small mb-4">
-    Видео с флагом «нужна обработка» не отправляются, пока не обработаны:
+    Видео и картинки с флагом «нужна обработка» не отправляются, пока не обработаны:
     кроп (обрезка краёв в пикселях), замазывание марок/водяных знаков (размытие
-    или цветной прямоугольник), сжатие и разрез длинных видео на части.
+    или цветной прямоугольник) и сжатие.
     Флаг ставится: из расширения (чекбокс в пикере), из ЛС (вопрос с кнопками),
     при добавлении с диска (по умолчанию) и постами в очереди с включённой
     опцией «Нужна обработка видео».
@@ -25,12 +25,26 @@
 
 <h2 class="h5 mb-2">Ждут обработки</h2>
 {% if waiting %}
+{# v0.4.75: панель массового действия (чекбоксы) — «отправить без обработки» #}
+<div class="card mb-2 border-0 shadow-none" id="tgq-batch-bar" style="background:transparent;">
+    <div class="card-body p-2 d-flex flex-wrap align-items-center gap-2">
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="tgq-select-all">
+            <i class="bi bi-check2-square"></i> Выбрать все
+        </button>
+        <button type="button" class="btn btn-sm btn-outline-primary" id="tgq-batch-skip-btn" disabled>
+            <i class="bi bi-send"></i> Отправить выбранные без обработки
+            <span class="badge text-bg-secondary ms-1" id="tgq-batch-count">0</span>
+        </button>
+        <span class="small text-muted">Чекбоксы — в первом столбце таблицы.</span>
+    </div>
+</div>
 <div class="card mb-4">
     <div class="card-body p-0">
         <div class="table-responsive">
             <table class="table table-hover mb-0 align-middle">
                 <thead class="table-light">
                     <tr>
+                        <th style="width:2.5rem;" aria-label="Выбрать"></th>
                         <th>#</th>
                         <th>Тип</th>
                         <th>Источник</th>
@@ -43,7 +57,14 @@
                 <tbody>
                     {% for p in waiting %}
                     <tr id="post-{{ p.id }}" style="scroll-margin-top: 1rem;"
-                        {% if p.preview %}data-preview='[{{ p.preview | tojson }}]'{% endif %}>
+                        {% if p.preview %}data-preview='[{{ p.preview | tojson }}]'{% endif %}
+                        {% if p.pstatus == 'processing' %}data-processing="1"{% endif %}>
+                        <td>
+                            {% if p.pstatus in ('pending', 'awaiting_decision', 'failed') %}
+                            <input class="form-check-input tgq-skip-check" type="checkbox" value="{{ p.id }}"
+                                   aria-label="Выбрать пост {{ p.id }} для отправки без обработки">
+                            {% endif %}
+                        </td>
                         <td class="tgq-preview-zone"><strong>{{ p.id }}</strong></td>
                         <td class="tgq-preview-zone">{{ file_type_icon(p.file_type) }} {{ p.file_type }}</td>
                         <td class="tgq-preview-zone">
@@ -57,8 +78,17 @@
                             <span class="text-muted">Входящие</span>
                             {% endif %}
                         </td>
-                        <td>
+                        <td style="min-width:11rem;">
                             <span class="badge {{ p.pstatus_badge }}">{{ p.pstatus_label }}</span>
+                            {% if p.pstatus == 'processing' %}
+                            <div class="progress mt-1" style="height:0.5rem;" role="progressbar"
+                                 aria-label="Прогресс обработки поста {{ p.id }}"
+                                 aria-valuemin="0" aria-valuemax="100">
+                                <div class="progress-bar progress-bar-striped progress-bar-animated"
+                                     id="tgq-progress-{{ p.id }}" style="width:0%"></div>
+                            </div>
+                            <div class="small text-muted" id="tgq-progress-text-{{ p.id }}">Старт…</div>
+                            {% endif %}
                             {% if p.pstatus == 'failed' and p.processing_error %}
                             <div class="small text-danger mt-1" title="{{ p.processing_error }}">
                                 {{ p.processing_error[:120] }}{% if p.processing_error|length > 120 %}…{% endif %}
@@ -68,7 +98,7 @@
                         <td class="small text-muted">{{ p.created_at }}</td>
                         <td class="text-end">
                             <a href="/processing/{{ p.id }}" class="btn btn-sm btn-primary"
-                               title="Кроп/замазывание марок/сжатие/разрез">
+                               title="Кроп/замазывание марок/сжатие">
                                 <i class="bi bi-sliders2"></i> Обработать
                             </a>
                             {% if p.pstatus == 'awaiting_decision' or p.pstatus == 'pending' or p.pstatus == 'failed' %}
@@ -153,4 +183,113 @@
 {% else %}
 <div class="alert alert-light border mb-0">Пока ничего не обработано.</div>
 {% endif %}
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+(function () {
+    "use strict";
+
+    // --- v0.4.75: чекбоксы → массовое «отправить без обработки» ---
+    function selectedIds() {
+        return Array.prototype.slice.call(document.querySelectorAll(".tgq-skip-check:checked"))
+            .map(function (cb) { return cb.value; });
+    }
+    function updateBatchBar() {
+        var n = selectedIds().length;
+        var btn = document.getElementById("tgq-batch-skip-btn");
+        var cnt = document.getElementById("tgq-batch-count");
+        if (btn) btn.disabled = n === 0;
+        if (cnt) cnt.textContent = String(n);
+    }
+    document.querySelectorAll(".tgq-skip-check").forEach(function (cb) {
+        cb.addEventListener("change", updateBatchBar);
+    });
+    var selectAll = document.getElementById("tgq-select-all");
+    if (selectAll) {
+        selectAll.addEventListener("click", function () {
+            var boxes = document.querySelectorAll(".tgq-skip-check");
+            var anyUnchecked = Array.prototype.some.call(boxes, function (cb) { return !cb.checked; });
+            boxes.forEach(function (cb) { cb.checked = anyUnchecked; });
+            if (anyUnchecked) {
+                selectAll.innerHTML = '<i class="bi bi-square"></i> Снять все';
+            } else {
+                selectAll.innerHTML = '<i class="bi bi-check2-square"></i> Выбрать все';
+            }
+            updateBatchBar();
+        });
+    }
+    var batchBtn = document.getElementById("tgq-batch-skip-btn");
+    if (batchBtn) {
+        batchBtn.addEventListener("click", function () {
+            var ids = selectedIds();
+            if (!ids.length) return;
+            if (!confirm("Отправить " + ids.length + " выбранных постов БЕЗ обработки?")) return;
+            var form = document.createElement("form");
+            form.method = "post";
+            form.action = "/web/processing/batch-skip";
+            ids.forEach(function (id) {
+                var inp = document.createElement("input");
+                inp.type = "hidden";
+                inp.name = "post_ids";
+                inp.value = id;
+                form.appendChild(inp);
+            });
+            batchBtn.disabled = true;
+            batchBtn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Отправляю…';
+            document.body.appendChild(form);
+            form.submit();
+        });
+    }
+    updateBatchBar();
+
+    // --- v0.4.75: живой прогресс постов «Обрабатывается…» ---
+    var processingRows = document.querySelectorAll("tr[data-processing='1']");
+    if (processingRows.length) {
+        var PHASES = {
+            "ffmpeg": "Кодирование",
+            "saving": "Сохранение результата",
+            "archiving": "Архивация"
+        };
+        function fmtProgress(info) {
+            var phase = PHASES[info.phase] || info.phase || "Обработка";
+            var bits = [phase];
+            if (info.frame && info.total_frames) {
+                bits.push(info.frame.toLocaleString("ru-RU") + " из " +
+                    info.total_frames.toLocaleString("ru-RU") + " кадров");
+            }
+            if (typeof info.percent === "number") {
+                bits.push(info.percent.toFixed(1) + "%");
+            }
+            if (info.fps) {
+                bits.push(info.fps + " fps");
+            }
+            return bits.join(" · ");
+        }
+        var timer = setInterval(function () {
+            fetch("/web/processing/progress").then(function (r) { return r.json(); }).then(function (data) {
+                var byId = {};
+                (data.items || []).forEach(function (it) { byId[it.post_id] = it; });
+                var anyRunning = false;
+                processingRows.forEach(function (row) {
+                    var pid = row.id.replace("post-", "");
+                    var info = byId[pid];
+                    if (!info) return;
+                    anyRunning = true;
+                    var bar = document.getElementById("tgq-progress-" + pid);
+                    var txt = document.getElementById("tgq-progress-text-" + pid);
+                    if (bar) bar.style.width = (info.percent || 3) + "%";
+                    if (txt) txt.textContent = fmtProgress(info);
+                });
+                // Задача исчезла из списка: терминальный статус — перезагрузка страницы
+                var noneRunning = (data.items || []).length === 0;
+                if (noneRunning && Object.keys(byId).length === 0) {
+                    clearInterval(timer);
+                    setTimeout(function () { location.reload(); }, 700);
+                }
+            }).catch(function () {});
+        }, 1000);
+    }
+})();
+</script>
 {% endblock %}

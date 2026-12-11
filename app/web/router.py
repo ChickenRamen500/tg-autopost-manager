@@ -95,6 +95,13 @@ def _checkbox(value: str | None) -> bool:
     return value is not None and value.lower() not in ("", "off", "false", "0")
 
 
+def _qs(text: str) -> str:
+    """URL-кодирует текст для query-параметра (флеш-сообщения gelbooru-страницы)."""
+    from urllib.parse import quote
+
+    return quote(str(text))
+
+
 async def _reload_scheduler_safe() -> None:
     """Перерегистрирует job'ы scheduler'а после изменения очередей.
 
@@ -2016,7 +2023,13 @@ async def web_processing_status(
     post_id: int,
     _user: str = Depends(verify_web_user),
 ) -> Any:
-    """JSON статус обработки (поллинг из редактора каждые 3 сек)."""
+    """JSON статус обработки (поллинг из редактора).
+
+    v0.4.75: поле progress — фаза + статистика ffmpeg (frame/total_frames/
+    percent) для полосы «обработано N из M кадров».
+    """
+    from app.services.processing import get_progress
+
     p = await posts_repo.get_post(post_id)
     if p is None:
         raise HTTPException(status_code=404, detail="Пост не найден")
@@ -2028,7 +2041,19 @@ async def web_processing_status(
         "has_file": bool(fp and Path(str(fp)).is_file()),
         "file_size": p.get("file_size"),
         "running": _processing_running(post_id),
+        "progress": get_progress(post_id),
     }
+
+
+@router.get("/web/processing/progress")
+async def web_processing_progress(_user: str = Depends(verify_web_user)) -> Any:
+    """JSON прогресс ВСЕХ активных задач обработки (поллинг списка /processing).
+
+    v0.4.75: [{post_id, phase, frame, total_frames, percent, fps, out_time…}]
+    """
+    from app.services.processing import running_progress
+
+    return {"items": running_progress()}
 
 
 @router.get("/web/processing/{post_id}/probe")
@@ -2196,12 +2221,15 @@ async def web_processing_process(
     crop_bottom: str = Form("0"),
     zones: str = Form("[]"),
     quality: str = Form("max"),
-    split_minutes: str = Form("0"),
     keep_original: str = Form("1"),
     _user: str = Depends(verify_web_user),
 ) -> Any:
-    """Запускает ffmpeg-обработку фоном: кроп (px) + замазывание зон + качество
-    + разрез на части. keep_original=1 → оригинал остаётся на диске."""
+    """Запускает ffmpeg-обработку фоном: кроп (px) + замазывание зон + качество.
+    keep_original=1 → оригинал остаётся на диске.
+
+    v0.4.75: «Разрез видео» удалён из UI (бесполезен в текущем виде) —
+    поле split_minutes из формы больше не приходит, конфиг всегда без разреза.
+    """
     from app.services.media.video_edit import normalize_config
     from app.services.processing import is_running, start_processing_job
 
@@ -2232,7 +2260,7 @@ async def web_processing_process(
             },
             "zones": zones_list,
             "quality": quality,
-            "split_minutes": split_minutes,
+            "split_minutes": 0,
             "keep_original": keep_original in ("1", "on", "true", "True"),
         }
     )
@@ -2243,11 +2271,57 @@ async def web_processing_process(
     if not started:
         raise HTTPException(status_code=409, detail="Обработка уже идёт")
     log.info(
-        "web: запущена обработка #%s (crop=%s zones=%d quality=%s split=%s мин keep_orig=%s, user=%s)",
+        "web: запущена обработка #%s (crop=%s zones=%d quality=%s keep_orig=%s, user=%s)",
         post_id, config["crop"], len(config["zones"]), config["quality"],
-        config["split_minutes"], config["keep_original"], _user,
+        config["keep_original"], _user,
     )
     return RedirectResponse(url=f"/processing/{post_id}", status_code=303)
+
+
+@router.post("/web/processing/batch-skip")
+async def web_processing_batch_skip(
+    request: Request,
+    post_ids: list[str] = Form(...),
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """Массовое «отправить без обработки» для выбранных чекбоксами постов (v0.4.75).
+
+    Идемпотентно по каждому посту (require_marked=False — флаг мог быть снят,
+    пока страница открыта, см. web_processing_skip). Посты, у которых прямо
+    сейчас идёт обработка, пропускаются с ошибкой в лог — пачка не падает.
+    После каждого поста — архивация (как в одиночном skip, v0.4.72).
+    """
+    from app.services.archive import archive_post_after_processing
+
+    skipped: list[int] = []
+    blocked: list[int] = []
+    for raw in post_ids[:500]:
+        try:
+            post_id = int(str(raw).strip())
+        except (ValueError, TypeError):
+            continue
+        try:
+            p = await _get_processing_post(post_id, require_marked=False)
+        except HTTPException:
+            continue  # пост уже удалён — не повод ронять всю пачку
+        if p.get("processing_status") == "processing" or _processing_running(post_id):
+            blocked.append(post_id)
+            continue
+        await posts_repo.set_processing_flags(
+            post_id, needs_processing=False, processing_status="skipped"
+        )
+        skipped.append(post_id)
+        try:
+            await archive_post_after_processing(post_id)
+        except Exception as e:  # noqa: BLE001 — архивация одного поста не критична
+            log.warning("web: архивация после batch-skip #%s не удалась: %s", post_id, e)
+    if blocked:
+        log.warning("web: batch-skip — пропущены (идёт обработка): %s", blocked)
+    log.info(
+        "web: batch-skip — %d постов без обработки (выбрано %d, user=%s)",
+        len(skipped), len(post_ids), _user,
+    )
+    return RedirectResponse(url="/processing", status_code=303)
 
 
 @router.post("/web/processing/{post_id}/skip")
@@ -2358,3 +2432,412 @@ async def web_settings_save(
         hours, _checkbox(ask_video_processing_dm), _user,
     )
     return _redirect_back(request)
+
+
+# ---------------------------------------------------------------------------
+# Gelbooru в вебе (v0.4.75): дублирует раздел бота (подписки, новые посты,
+# blacklist) отдельной вкладкой — то же, что /menu → Gelbooru, но в браузере.
+# Данные те же таблицы (tag_subscriptions, gelbooru_seen_posts,
+# gelbooru_blacklist_tags), действия те же сервисы — бот и веб не конфликтуют.
+# ---------------------------------------------------------------------------
+
+GELBOORU_PER_PAGE = 30
+
+
+async def _gelbooru_admin_user_id() -> int | None:
+    """user_id для подписок, создаваемых из веба.
+
+    Веб-аутентификация — HTTP Basic (не tg), своего users-ряд тут нет.
+    Берём первого admin'а из users (в проде он всегда есть — бот создаёт при
+    /start); если пользователей нет вовсе — None: user_id подписки — FK на
+    users, создание из веба недоступно до первого /start в боте.
+    """
+    try:
+        from app.repositories import users as users_repo
+
+        users = await users_repo.list_users()
+        for u in users:
+            if u.get("role") == "admin":
+                return int(u["id"])
+        if users:
+            return int(users[0]["id"])
+    except Exception as e:  # noqa: BLE001
+        log.warning("gelbooru: не удалось найти пользователя: %s", e)
+    return None
+
+
+@router.get("/gelbooru")
+async def page_gelbooru(
+    request: Request,
+    tab: str = "new",
+    page: int = 1,
+    sub_id: int | None = None,
+    msg: str | None = None,
+    _user: str = Depends(verify_web_user),
+) -> Any:
+    """Страница «Gelbooru» (v0.4.75): новые посты, подписки, blacklist.
+
+    ?tab=new|subs|blacklist, ?page= — пагинация новых постов,
+    ?sub_id= — фильтр новых постов по подписке, ?msg= — флеш-сообщение.
+    """
+    from app.repositories import gelbooru_subs as gs_repo
+    from app.repositories import subscriptions as subs_repo
+
+    if tab not in ("new", "subs", "blacklist"):
+        tab = "new"
+
+    new_total = await gs_repo.count_new_posts_all()
+    sent_total = await gs_repo.count_sent_posts_all()
+
+    # --- Новые посты (с пагинацией) ---
+    seen: list[dict[str, Any]] = []
+    seen_total = 0
+    pages = 1
+    page = max(1, page)
+    if tab == "new":
+        seen_total = new_total if sub_id is None else await gs_repo.count_new_posts(sub_id)
+        pages = max(1, math.ceil(seen_total / GELBOORU_PER_PAGE))
+        page = max(1, min(page, pages))
+        seen = await gs_repo.list_new_posts_all(
+            limit=GELBOORU_PER_PAGE,
+            offset=(page - 1) * GELBOORU_PER_PAGE,
+            subscription_id=sub_id,
+        )
+
+    # --- Подписки (+ новые посты, + имена очередей) ---
+    subs: list[dict[str, Any]] = []
+    if tab == "subs":
+        subs = await subs_repo.list_subscriptions(active_only=False)
+        queues = await queues_repo.list_queues(active_only=True)
+        queues_by_id = {q["id"]: q["name"] for q in queues}
+        for s in subs:
+            s["new_count"] = await gs_repo.count_new_posts(s["id"])
+            s["queue_name"] = queues_by_id.get(s.get("default_queue_id"))
+
+    # --- Очереди для формы «Отправить» и формы подписки ---
+    queues = await queues_repo.list_queues(active_only=True)
+    blacklist = await gs_repo.list_blacklist_tags() if tab == "blacklist" else []
+
+    ctx = {
+        "request": request,
+        "active_page": "gelbooru",
+        "tab": tab,
+        "msg": msg,
+        "sub_id": sub_id,
+        "new_total": new_total,
+        "sent_total": sent_total,
+        "seen": seen,
+        "seen_total": seen_total,
+        "page": page,
+        "pages": pages,
+        "subs": subs,
+        "queues": queues,
+        "blacklist": blacklist,
+    }
+    return templates.TemplateResponse(request, "pages/gelbooru.html", ctx)
+
+
+@router.post("/web/gelbooru/subs/create")
+async def web_gelbooru_sub_create(
+    request: Request,
+    tags: str = Form(""),
+    check_interval_hours: str = Form("6"),
+    notify_interval_minutes: str = Form("60"),
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """Создание подписки Gelbooru из веба (аналог FSM бота)."""
+    from app.repositories import subscriptions as subs_repo
+
+    tag_list = [t for t in (tags or "").split() if t]
+    if not tag_list:
+        return RedirectResponse(url="/gelbooru?tab=subs&msg=" + _qs("Теги не могут быть пустыми"), status_code=303)
+    try:
+        hours = max(1, min(int(float(check_interval_hours)), 168))
+    except (ValueError, TypeError):
+        hours = 6
+    try:
+        minutes = max(0, min(int(float(notify_interval_minutes)), 1440))
+    except (ValueError, TypeError):
+        minutes = 60
+
+    owner_id = await _gelbooru_admin_user_id()
+    if owner_id is None:
+        return RedirectResponse(
+            url="/gelbooru?tab=subs&msg=" + _qs(
+                "В БД нет пользователей — сделайте /start в боте, затем создайте подписку"
+            ),
+            status_code=303,
+        )
+    try:
+        sub_id = await subs_repo.create_subscription(
+            user_id=owner_id,
+            site="gelbooru",
+            tags=tag_list,
+            check_interval_hours=hours,
+            notify_interval_minutes=minutes,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("web: gelbooru create sub: %s", e)
+        return RedirectResponse(url="/gelbooru?tab=subs&msg=" + _qs(f"Ошибка создания: {e}"), status_code=303)
+    log.info("web: gelbooru подписка #%s создана (tags=%s, user=%s)", sub_id, tag_list, _user)
+    return RedirectResponse(url="/gelbooru?tab=subs&msg=" + _qs(f"Подписка #{sub_id} создана"), status_code=303)
+
+
+@router.post("/web/gelbooru/subs/{sub_id}/edit")
+async def web_gelbooru_sub_edit(
+    sub_id: int,
+    request: Request,
+    check_interval_hours: str = Form("6"),
+    notify_interval_minutes: str = Form("60"),
+    default_queue_id: str = Form("0"),
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """Правка подписки: интервалы проверки/уведомлений + очередь по умолчанию."""
+    from app.repositories import subscriptions as subs_repo
+
+    sub = await subs_repo.get_subscription(sub_id)
+    if sub is None:
+        raise HTTPException(status_code=404, detail=f"Подписка #{sub_id} не найдена")
+    try:
+        hours = max(1, min(int(float(check_interval_hours)), 168))
+    except (ValueError, TypeError):
+        hours = int(sub.get("check_interval_hours") or 6)
+    try:
+        minutes = max(0, min(int(float(notify_interval_minutes)), 1440))
+    except (ValueError, TypeError):
+        minutes = int(sub.get("notify_interval_minutes") or 60)
+    try:
+        qid = int(default_queue_id)
+    except (ValueError, TypeError):
+        qid = 0
+
+    try:
+        await subs_repo.set_check_interval(sub_id, hours)
+    except ValueError as e:
+        return RedirectResponse(url="/gelbooru?tab=subs&msg=" + _qs(str(e)), status_code=303)
+    await subs_repo.set_notify_interval(sub_id, minutes)
+    await subs_repo.set_default_queue(sub_id, None if qid == 0 else qid)
+    log.info("web: gelbooru подписка #%s обновлена (check=%sч notify=%sмин queue=%s, user=%s)",
+             sub_id, hours, minutes, qid, _user)
+    return RedirectResponse(url="/gelbooru?tab=subs&msg=" + _qs(f"Подписка #{sub_id} обновлена"), status_code=303)
+
+
+@router.post("/web/gelbooru/subs/{sub_id}/toggle")
+async def web_gelbooru_sub_toggle(
+    sub_id: int,
+    request: Request,
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """Вкл/выкл подписку (is_active)."""
+    from app.repositories import subscriptions as subs_repo
+
+    sub = await subs_repo.get_subscription(sub_id)
+    if sub is None:
+        raise HTTPException(status_code=404, detail=f"Подписка #{sub_id} не найдена")
+    new_active = not bool(sub.get("is_active"))
+    await subs_repo.set_active(sub_id, new_active)
+    log.info("web: gelbooru подписка #%s %s (user=%s)", sub_id, "включена" if new_active else "выключена", _user)
+    return RedirectResponse(url="/gelbooru?tab=subs", status_code=303)
+
+
+@router.post("/web/gelbooru/subs/{sub_id}/delete")
+async def web_gelbooru_sub_delete(
+    sub_id: int,
+    request: Request,
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """Удаление подписки (seen-посты уходят по CASCADE)."""
+    from app.repositories import subscriptions as subs_repo
+
+    ok = await subs_repo.remove_subscription(sub_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Подписка #{sub_id} не найдена")
+    log.info("web: gelbooru подписка #%s удалена (user=%s)", sub_id, _user)
+    return RedirectResponse(url="/gelbooru?tab=subs&msg=" + _qs(f"Подписка #{sub_id} удалена"), status_code=303)
+
+
+@router.post("/web/gelbooru/subs/{sub_id}/check")
+async def web_gelbooru_sub_check(
+    sub_id: int,
+    request: Request,
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """Ручная проверка подписки прямо сейчас (check_subscription + mark_checked)."""
+    from app.repositories import subscriptions as subs_repo
+    from app.services.gelbooru_subscriptions import check_subscription
+
+    sub = await subs_repo.get_subscription(sub_id)
+    if sub is None:
+        raise HTTPException(status_code=404, detail=f"Подписка #{sub_id} не найдена")
+    try:
+        new_count = await check_subscription(sub)
+        await subs_repo.mark_checked(sub_id)
+    except Exception as e:  # noqa: BLE001
+        log.warning("web: gelbooru check #%s: %s", sub_id, e)
+        return RedirectResponse(url="/gelbooru?tab=subs&msg=" + _qs(f"Ошибка проверки: {e}"), status_code=303)
+    log.info("web: gelbooru подписка #%s проверена вручную (+%d новых, user=%s)", sub_id, new_count, _user)
+    return RedirectResponse(
+        url="/gelbooru?tab=subs&msg=" + _qs(f"Проверено: {new_count} новых постов"), status_code=303
+    )
+
+
+@router.post("/web/gelbooru/seen/{seen_id}/send")
+async def web_gelbooru_seen_send(
+    seen_id: int,
+    request: Request,
+    queue_id: str = Form("0"),
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """Отправка seen-поста в очередь/Входящие (send_seen_post_to_queue)."""
+    from app.services.gelbooru_subscriptions import send_seen_post_to_queue
+
+    try:
+        qid = int(queue_id)
+    except (ValueError, TypeError):
+        qid = 0
+    target = None if qid == 0 else qid
+    try:
+        post_pk = await send_seen_post_to_queue(seen_id, queue_id=target)
+    except Exception as e:  # noqa: BLE001
+        log.exception("web: gelbooru send seen #%s: %s", seen_id, e)
+        return RedirectResponse(url="/gelbooru?tab=new&msg=" + _qs(f"Ошибка отправки: {e}"), status_code=303)
+    if post_pk is None:
+        return RedirectResponse(
+            url="/gelbooru?tab=new&msg=" + _qs("Не удалось отправить (пост уже обработан или нет URL)"),
+            status_code=303,
+        )
+    label = "Входящие" if target is None else f"очередь #{target}"
+    log.info("web: gelbooru seen #%s → пост #%s (%s, user=%s)", seen_id, post_pk, label, _user)
+    return RedirectResponse(
+        url="/gelbooru?tab=new&msg=" + _qs(f"Отправлено в {label} (пост #{post_pk}) — worker скачает файл"),
+        status_code=303,
+    )
+
+
+@router.post("/web/gelbooru/seen/{seen_id}/skip")
+async def web_gelbooru_seen_skip(
+    seen_id: int,
+    request: Request,
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """Пропустить seen-пост (mark_ignored)."""
+    from app.repositories import gelbooru_subs as gs_repo
+
+    ok = await gs_repo.mark_ignored(seen_id)
+    if not ok:
+        return RedirectResponse(
+            url="/gelbooru?tab=new&msg=" + _qs("Пост уже обработан или не найден"), status_code=303
+        )
+    log.info("web: gelbooru seen #%s пропущен (user=%s)", seen_id, _user)
+    return _redirect_back(request)
+
+
+@router.post("/web/gelbooru/blacklist/add")
+async def web_gelbooru_blacklist_add(
+    request: Request,
+    tag: str = Form(""),
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """Добавить тег в глобальный blacklist (исключается из ВСЕХ подписок)."""
+    from app.repositories import gelbooru_subs as gs_repo
+
+    clean = (tag or "").strip().lstrip("-").lower()
+    if not clean:
+        return RedirectResponse(url="/gelbooru?tab=blacklist&msg=" + _qs("Тег не может быть пустым"), status_code=303)
+    try:
+        rid = await gs_repo.add_blacklist_tag(clean)
+    except Exception as e:  # noqa: BLE001
+        return RedirectResponse(url="/gelbooru?tab=blacklist&msg=" + _qs(f"Ошибка: {e}"), status_code=303)
+    if rid is None:
+        return RedirectResponse(url="/gelbooru?tab=blacklist&msg=" + _qs(f"Тег «{clean}» уже в blacklist"), status_code=303)
+    log.info("web: gelbooru blacklist + %s (user=%s)", clean, _user)
+    return RedirectResponse(url="/gelbooru?tab=blacklist&msg=" + _qs(f"Тег «{clean}» добавлен"), status_code=303)
+
+
+@router.post("/web/gelbooru/blacklist/remove")
+async def web_gelbooru_blacklist_remove(
+    request: Request,
+    tag: str = Form(...),
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """Удалить тег из blacklist."""
+    from app.repositories import gelbooru_subs as gs_repo
+
+    ok = await gs_repo.remove_blacklist_tag(tag)
+    if not ok:
+        return RedirectResponse(url="/gelbooru?tab=blacklist&msg=" + _qs(f"Тег «{tag}» не найден"), status_code=303)
+    log.info("web: gelbooru blacklist - %s (user=%s)", tag, _user)
+    return RedirectResponse(url="/gelbooru?tab=blacklist", status_code=303)
+
+
+@router.get("/web/gelbooru/preview")
+async def web_gelbooru_preview(
+    seen_id: int,
+    _user: str = Depends(verify_web_user),
+) -> Any:
+    """Превью seen-поста через наш сервер (v0.4.75).
+
+    Gelbooru блокирует хотлинкинг: <img src=preview_url> из браузера (Referer =
+    наша страница) отдаёт отказ. Сервер скачивает превью с браузерным UA и
+    Referer gelbooru.com (как бот в карточках) и кэширует в
+    data/gelbooru_previews/<seen_id>.<ext>.
+    """
+    from fastapi.responses import Response
+
+    from app.repositories import gelbooru_subs as gs_repo
+
+    seen = await gs_repo.get_seen_post(seen_id)
+    if seen is None or not seen.get("preview_url"):
+        raise HTTPException(status_code=404, detail="Превью недоступно")
+    url = str(seen["preview_url"])
+
+    low = url.lower().split("?")[0]
+    ext = ".jpg"
+    for e in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+        if low.endswith(e):
+            ext = e
+            break
+    media_type = {
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+        ".webp": "image/webp", ".gif": "image/gif",
+    }.get(ext, "image/jpeg")
+
+    cache_dir: Path | None = None
+    try:
+        from app.config.settings import settings
+
+        cache_dir = Path(settings.data_dir) / "gelbooru_previews"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        log.warning("gelbooru preview: кэш недоступен: %s", e)
+        cache_dir = None
+    cache = (cache_dir / f"{seen_id}{ext}") if cache_dir is not None else None
+    if cache is not None and cache.is_file() and cache.stat().st_size > 0:
+        return FileResponse(str(cache), media_type=media_type)
+
+    import aiohttp
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+        ),
+        "Referer": "https://gelbooru.com/",
+    }
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.get(url, headers=headers) as resp:
+                if resp.status != 200:
+                    raise HTTPException(status_code=502, detail=f"Gelbooru отдал HTTP {resp.status}")
+                data = await resp.read()
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001 — сеть/таймаут
+        raise HTTPException(status_code=502, detail=f"Не удалось скачать превью: {e}") from e
+
+    if cache is not None and data:
+        try:
+            cache.write_bytes(data)
+        except OSError:
+            pass
+    return Response(content=data, media_type=media_type)
