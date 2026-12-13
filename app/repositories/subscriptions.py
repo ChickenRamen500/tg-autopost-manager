@@ -164,6 +164,27 @@ async def set_default_queue(subscription_id: int, queue_id: int | None) -> bool:
     return changed
 
 
+async def set_backfill_pid(subscription_id: int, pid: int) -> bool:
+    """Устанавливает счётчик backfill-страниц («⬇ Загрузить ещё», v0.4.76).
+
+    pid — номер следующей gelbooru-страницы (при limit=100 постов/страницу),
+    которая ещё НЕ догружена. 0 = backfill ещё не запускался (регулярный чек
+    с pid=0 всё, что мог, уже покрыл; первая догрузка снова возьмёт pid=0,
+    но с limit=100 — покроет и посты за пределами лимита чека).
+    """
+    if pid < 0:
+        pid = 0
+    db = get_db()
+    cur = await db.execute(
+        "UPDATE tag_subscriptions SET backfill_pid = ? WHERE id = ?",
+        (pid, subscription_id),
+    )
+    await db.commit()
+    changed = cur.rowcount > 0
+    await cur.close()
+    return changed
+
+
 async def set_check_interval(subscription_id: int, hours: int) -> bool:
     """Устанавливает интервал проверки (часы). Должно быть > 0."""
     if hours <= 0:

@@ -19,6 +19,11 @@
 Отправка поста в очередь (UI этап 4 → mark_sent + создание posts-поста):
   send_seen_post_to_queue(seen_id, queue_id) → создаёт posts-пост status='new'
   + enqueue download → mark_sent(seen_id, post_pk).
+
+Backfill старых постов (v0.4.76, кнопка «⬇ Загрузить ещё» в боте и вебе):
+  load_more_posts(subscription, pages) — догружает страницы pid >= backfill_pid
+  (limit=100/страницу) с той же дедупликацией; load_more_all_subscriptions() —
+  по всем активным подпискам сразу.
 """
 from __future__ import annotations
 
@@ -99,12 +104,25 @@ async def check_subscription(subscription: dict[str, Any]) -> int:
         log.info("check_subscription: #%s — 0 постов найдено", sub_id)
         return 0
 
+    new_count = await _ingest_posts(sub_id, posts)
+
+    log.info("check_subscription: #%s — найдено %d, новых %d", sub_id, len(posts), new_count)
+    return new_count
+
+
+async def _ingest_posts(sub_id: int, posts: list[dict[str, Any]]) -> int:
+    """Добавляет посты gelbooru в seen_posts со статусом 'new' с дедупликацией.
+
+    Общая логика для регулярного чека (check_subscription, pid=0) и backfill
+    (load_more_posts, старые страницы): кросс-подписочная дедуп по md5 +
+    внутриподписочная по post_id. Возвращает число реально добавленных постов.
+    """
     new_count = 0
     for raw_post in posts:
         try:
             fields = _extract_post_fields(raw_post)
         except (ValueError, TypeError) as e:
-            log.warning("check_subscription: пост без id/query=%r: %s", query, e)
+            log.warning("_ingest_posts: пост без id (sub #%s): %s", sub_id, e)
             continue
 
         if not fields["post_id"]:
@@ -130,8 +148,6 @@ async def check_subscription(subscription: dict[str, Any]) -> int:
         )
         if added is not None:
             new_count += 1
-
-    log.info("check_subscription: #%s — найдено %d, новых %d", sub_id, len(posts), new_count)
     return new_count
 
 
@@ -195,6 +211,103 @@ async def _maybe_notify(subscription: dict[str, Any], new_count: int) -> bool:
 
     await subs_repo.set_last_notified(sub_id)
     return True
+
+
+# ---------------------------------------------------------------------------
+# Backfill — догрузка СТАРЫХ постов (кнопка «⬇ Загрузить ещё», v0.4.76)
+# ---------------------------------------------------------------------------
+
+# Лимит постов на страницу backfill (gelbooru API max = 100).
+# Регулярный чек использует settings.gelbooru_search_limit (обычно 50) на pid=0;
+# backfill ходит по pid >= backfill_pid при limit=100 — первая догрузка (pid=0,
+# limit=100) покрывает и посты 51–100, пропущенные чеком с меньшим лимитом.
+BACKFILL_PAGE_LIMIT = 100
+BACKFILL_MAX_PAGES = 10  # защита от runaway-догрузки за один вызов
+
+
+async def load_more_posts(subscription: dict[str, Any], pages: int = 1) -> dict[str, Any]:
+    """Догружает СТАРЫЕ посты подписки (страницы pid >= backfill_pid, v0.4.76).
+
+    Проблема: check_subscription всегда запрашивает pid=0 — посты старше
+    первой страницы не попадают в seen_posts никогда. Кнопка «⬇ Загрузить ещё»
+    (бот + веб) вызывает эту функцию.
+
+    Как работает:
+      1. pid = backfill_pid подписки (0 при первом вызове — страница с
+         limit=100 включает посты, пропущенные регулярным чеком).
+      2. search_posts(query, pid, limit=BACKFILL_PAGE_LIMIT) — запрос тот же,
+         что у чека (tags + глобальный blacklist).
+      3. Ингест через _ingest_posts — дедупликация отсекает уже известные.
+      4. backfill_pid увеличивается на число реально догруженных страниц.
+    Пустая страница → стоп (старее постов нет), pid НЕ двигается —
+    чтобы следующий клик не перескочил страницу.
+
+    Возвращает dict: {added, fetched, pages_loaded, empty, error}.
+    """
+    sub_id = subscription["id"]
+    result: dict[str, Any] = {"added": 0, "fetched": 0, "pages_loaded": 0, "empty": False, "error": None}
+
+    tags = subscription.get("tags") or []
+    if not tags:
+        result["error"] = "подписка без тегов"
+        return result
+
+    pages = max(1, min(pages, BACKFILL_MAX_PAGES))
+
+    # Глобальный blacklist (-tag1 -tag2 ...) — как у регулярного чека
+    blacklist_suffix = await gs_repo.get_blacklist_query_suffix()
+    query = _build_query(tags, blacklist_suffix)
+
+    from app.services.parsers.gelbooru.client import gelbooru_client
+
+    start_pid = int(subscription.get("backfill_pid") or 0)
+    pid = start_pid
+    for _ in range(pages):
+        try:
+            posts = await gelbooru_client.search_posts(query, pid=pid, limit=BACKFILL_PAGE_LIMIT)
+        except Exception as e:  # noqa: BLE001 — не роняем вызывающего
+            log.warning("load_more_posts: gelbooru API ошибка для #%s pid=%d: %s", sub_id, pid, e)
+            result["error"] = str(e)
+            break
+        if not posts:
+            # Пустая страница: старее постов нет (или API капризничает) —
+            # pid НЕ двигаем, чтобы не пропускать страницу при следующем клике.
+            result["empty"] = True
+            break
+        result["fetched"] += len(posts)
+        result["added"] += await _ingest_posts(sub_id, posts)
+        result["pages_loaded"] += 1
+        pid += 1
+
+    if pid > start_pid:
+        await subs_repo.set_backfill_pid(sub_id, pid)
+
+    log.info(
+        "load_more_posts: #%s — страниц %d (pid %d→%d), найдено %d, новых %d%s",
+        sub_id, result["pages_loaded"], start_pid, pid,
+        result["fetched"], result["added"], ", пусто" if result["empty"] else "",
+    )
+    return result
+
+
+async def load_more_all_subscriptions(pages: int = 1) -> dict[str, int]:
+    """Догружает старые посты по ВСЕМ активным подпискам (кнопка в списке постов).
+
+    Возвращает {subs, added, errors}.
+    """
+    subs = await subs_repo.list_subscriptions(active_only=True)
+    total_added = 0
+    errors = 0
+    for sub in subs:
+        r = await load_more_posts(sub, pages=pages)
+        total_added += r["added"]
+        if r["error"]:
+            errors += 1
+    log.info(
+        "load_more_all_subscriptions: подписок %d, догружено %d постов, ошибок %d",
+        len(subs), total_added, errors,
+    )
+    return {"subs": len(subs), "added": total_added, "errors": errors}
 
 
 # ---------------------------------------------------------------------------

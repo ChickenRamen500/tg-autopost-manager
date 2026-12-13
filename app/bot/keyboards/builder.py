@@ -451,6 +451,10 @@ def gelbooru_sub_card(sub: dict, new_count: int = 0, default_queue_name: str | N
     if new_count > 0:
         kb.button(text=f"🆕 Новые посты ({new_count})", callback_data=f"gb:seen:{sub['id']}")
     kb.button(text="🔄 Проверить сейчас", callback_data=f"gb:sub:{sub['id']}:check")
+    kb.button(
+        text="⬇ Загрузить старые посты",
+        callback_data=f"gb:sub:{sub['id']}:more",
+    )
     # Настройки интервалов
     kb.button(
         text=f"⏱ Интервал проверки: {sub['check_interval_hours']}ч",
@@ -493,12 +497,18 @@ def gelbooru_interval_picker(sub_id: int, kind: str, current: int) -> InlineKeyb
     return kb.as_markup()
 
 
-def gelbooru_seen_list(items: list[dict], sub_id: int | None = None) -> InlineKeyboardMarkup:
+def gelbooru_seen_list(
+    items: list[dict],
+    sub_id: int | None = None,
+    can_load_more: bool = False,
+) -> InlineKeyboardMarkup:
     """Список новых постов кнопками (для выбора карточки).
 
     items — list из gelbooru_subs.list_new_posts / list_new_posts_all.
     sub_id — если просмотр в рамках одной подписки, «Назад» → gb:seen:<sub_id>,
     иначе → gb:menu.
+    can_load_more — показать кнопку «⬇ Загрузить ещё» (backfill старых постов,
+    v0.4.76): sub_id задан → догрузка этой подписки, иначе — всех активных.
     """
     kb = InlineKeyboardBuilder()
     for it in items[:15]:
@@ -511,6 +521,9 @@ def gelbooru_seen_list(items: list[dict], sub_id: int | None = None) -> InlineKe
         )
     if not items:
         kb.button(text="📭 Пусто", callback_data="noop")
+    if can_load_more:
+        more_cb = f"gb:loadmore:{sub_id}" if sub_id else "gb:loadmore:0"
+        kb.button(text="⬇ Загрузить ещё посты", callback_data=more_cb)
     back_cb = f"gb:seen:{sub_id}" if sub_id else "gb:menu"
     kb.button(text="🔙 Назад", callback_data=back_cb)
     kb.adjust(1)

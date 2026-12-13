@@ -119,6 +119,28 @@
 {% else %}
 <div class="alert alert-light border">Новых постов нет — подпишитесь на теги во вкладке «Подписки», worker проверит их сам.</div>
 {% endif %}
+
+{% if sub_id or subs_any %}
+<div class="card mt-3">
+    <div class="card-body py-2 d-flex align-items-center gap-2 flex-wrap">
+        <span class="small text-muted mb-0">
+            <i class="bi bi-cloud-download"></i>
+            {% if sub_id %}Подписка #{{ sub_id }}: {% endif %}регулярная проверка находит только посты новее первой страницы — можно догрузить старые:
+        </span>
+        <form method="post" action="/web/gelbooru/subs/{{ sub_id or 0 }}/more" class="d-flex align-items-center gap-1">
+            <input type="hidden" name="back_to" value="new">
+            <select name="pages" class="form-select form-select-sm" style="width:auto" aria-label="Сколько страниц догрузить">
+                <option value="1">1 стр (~100)</option>
+                <option value="2">2 стр (~200)</option>
+                <option value="5">5 стр (~500)</option>
+            </select>
+            <button type="submit" class="btn btn-sm btn-outline-primary">
+                <i class="bi bi-cloud-download"></i> Загрузить ещё
+            </button>
+        </form>
+    </div>
+</div>
+{% endif %}
 {% endif %}
 
 {# ============================= TAB: подписки ============================= #}
@@ -216,6 +238,10 @@
                                 <a class="btn btn-sm btn-outline-primary" href="/gelbooru?tab=new&amp;sub_id={{ s.id }}" title="Новые посты подписки">
                                     <i class="bi bi-images"></i>
                                 </a>
+                                <button form="gb-more-{{ s.id }}" type="submit" class="btn btn-sm btn-outline-primary"
+                                        title="Догрузить старые посты (до 100 за раз)">
+                                    <i class="bi bi-cloud-download"></i>
+                                </button>
                                 <button form="gb-check-{{ s.id }}" type="submit" class="btn btn-sm btn-outline-success" title="Проверить сейчас">
                                     <i class="bi bi-arrow-repeat"></i>
                                 </button>
@@ -242,6 +268,10 @@
     {% for s in subs %}
     <form id="gb-edit-{{ s.id }}" method="post" action="/web/gelbooru/subs/{{ s.id }}/edit"></form>
     <form id="gb-check-{{ s.id }}" method="post" action="/web/gelbooru/subs/{{ s.id }}/check"></form>
+    <form id="gb-more-{{ s.id }}" method="post" action="/web/gelbooru/subs/{{ s.id }}/more">
+        <input type="hidden" name="pages" value="1">
+        <input type="hidden" name="back_to" value="subs">
+    </form>
     <form id="gb-toggle-{{ s.id }}" method="post" action="/web/gelbooru/subs/{{ s.id }}/toggle"></form>
     <form id="gb-del-{{ s.id }}" method="post" action="/web/gelbooru/subs/{{ s.id }}/delete"></form>
     {% endfor %}

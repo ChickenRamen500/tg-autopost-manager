@@ -3,8 +3,9 @@
 Интерфейс:
   🖼 Gelbooru (главное меню)
     ├── 🆕 Новые посты — список всех новых постов по всем подпискам
-    │   └── карточка поста: [📤 Отправить][⏭ Пропустить][⬅ Назад][Далее ➡]
-    │       └── Отправить → выбор очереди (или «Во Входящие»)
+    │   ├── карточка поста: [📤 Отправить][⏭ Пропустить][⬅ Назад][Далее ➡]
+    │   │   └── Отправить → выбор очереди (или «Во Входящие»)
+    │   └── [⬇ Загрузить ещё посты] — backfill старых постов (v0.4.76)
     ├── 📋 Подписки — список + добавить
     │   └── карточка подписки: [🔄 Проверить][⏸/▶ Вкл][🗑 Удалить]
     └── 🚫 Blacklist тегов — список + добавить/удалить
@@ -286,6 +287,26 @@ async def cb_gelbooru_sub_card(call: CallbackQuery, user_role: str | None = None
         except Exception as e:  # noqa: BLE001
             logger.warning("Ручная проверка подписки #%s: %s", sub_id, e)
             await call.answer(f"⚠️ Ошибка проверки: {e}", show_alert=True)
+    elif action == "more":
+        # ⬇ Загрузить старые посты (backfill, v0.4.76)
+        from app.services.gelbooru_subscriptions import load_more_posts
+
+        try:
+            r = await load_more_posts(sub, pages=1)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Backfill подписки #%s: %s", sub_id, e)
+            await call.answer(f"⚠️ Ошибка загрузки: {e}", show_alert=True)
+            return
+        if r["error"]:
+            await call.answer(f"⚠️ Ошибка gelbooru API: {r['error']}", show_alert=True)
+            return
+        if r["empty"]:
+            await call.answer("📭 Больше постов по этим тегам не найдено (дошли до конца)", show_alert=True)
+        elif r["added"] == 0:
+            await call.answer("⬇ Новых постов на странице нет (все уже известны)", show_alert=True)
+        else:
+            await call.answer(f"⬇ Догружено {r['added']} постов", show_alert=True)
+        # Далее код ниже сам перерисует карточку с обновлённым счётчиком новых постов
     elif action == "setqueue":
         # setqueue (4 parts) = показать picker
         # setqueue:<qid> (5 parts) = применить значение
@@ -489,7 +510,7 @@ async def cb_gelbooru_seen_all(call: CallbackQuery, user_role: str | None = None
 
     items = await gs_repo.list_new_posts_all(limit=15)
     text = f"🆕 <b>Новые посты Gelbooru</b> ({len(items)})"
-    await _replace_message(call, text, reply_markup=kb.gelbooru_seen_list(items, sub_id=None))
+    await _replace_message(call, text, reply_markup=kb.gelbooru_seen_list(items, sub_id=None, can_load_more=True))
     await call.answer()
 
 
@@ -522,7 +543,7 @@ async def cb_gelbooru_seen_dispatch(call: CallbackQuery, state: FSMContext, user
 
         items = await gs_repo.list_new_posts(sub_id, limit=15)
         text = f"🆕 <b>Новые посты подписки #{sub_id}</b> ({len(items)})"
-        await _replace_message(call, text, reply_markup=kb.gelbooru_seen_list(items, sub_id=sub_id))
+        await _replace_message(call, text, reply_markup=kb.gelbooru_seen_list(items, sub_id=sub_id, can_load_more=True))
         await call.answer()
         return
 
@@ -621,7 +642,7 @@ async def _do_send(call: CallbackQuery, seen_id: int, queue_id: int | None) -> N
         await _replace_message(
             call,
             f"🆕 <b>Новые посты Gelbooru</b> ({len(all_items)})\n\nВсе посты просмотрены!",
-            reply_markup=kb.gelbooru_seen_list(all_items, sub_id=None),
+            reply_markup=kb.gelbooru_seen_list(all_items, sub_id=None, can_load_more=True),
         )
 
 
@@ -660,7 +681,7 @@ async def _do_skip(call: CallbackQuery, seen_id: int) -> None:
         await _replace_message(
             call,
             f"🆕 <b>Новые посты Gelbooru</b> ({len(all_items)})\n\nВсе посты просмотрены!",
-            reply_markup=kb.gelbooru_seen_list(all_items, sub_id=None),
+            reply_markup=kb.gelbooru_seen_list(all_items, sub_id=None, can_load_more=True),
         )
 
 
@@ -693,6 +714,57 @@ async def _navigate(call: CallbackQuery, seen_id: int, direction: int) -> None:
         return
     next_seen_id = items[new_idx]["id"]
     await _send_seen_card(call, next_seen_id, list_ctx={"sub_id": sub_id})
+
+
+@router.callback_query(F.data.startswith("gb:loadmore:"))
+async def cb_gelbooru_load_more(call: CallbackQuery, user_role: str | None = None) -> None:
+    """⬇ Догрузка старых постов из списка новых (backfill, v0.4.76).
+
+    gb:loadmore:<sub_id> — догрузка одной подписки;
+    gb:loadmore:0        — по всем активным подпискам.
+    """
+    if not await _require_admin(call, user_role):
+        return
+    parts = call.data.split(":")
+    if len(parts) < 3:
+        await call.answer("Неверный callback", show_alert=True)
+        return
+    target = await _safe_int(parts[2], call, "sub_id")
+    if target is None:
+        return
+
+    from app.repositories import gelbooru_subs as gs_repo
+    from app.repositories import subscriptions as subs_repo
+    from app.services.gelbooru_subscriptions import load_more_all_subscriptions, load_more_posts
+
+    # Отвечаем сразу — снимаем «крутилку» (загрузка может занять пару секунд)
+    await call.answer("⏳ Загружаю старые посты…")
+
+    if target == 0:
+        r = await load_more_all_subscriptions(pages=1)
+        if r["errors"]:
+            summary = f"⬇ Догружено {r['added']} постов по {r['subs']} подпискам (ошибок: {r['errors']})"
+        else:
+            summary = f"⬇ Догружено {r['added']} постов по {r['subs']} подпискам"
+        if r["added"] == 0:
+            summary += " — старее постов не найдено"
+        items = await gs_repo.list_new_posts_all(limit=15)
+        text = f"🆕 <b>Новые посты Gelbooru</b> ({len(items)})\n\n{summary}"
+        await _replace_message(call, text, reply_markup=kb.gelbooru_seen_list(items, sub_id=None, can_load_more=True))
+        return
+
+    sub = await subs_repo.get_subscription(target)
+    if sub is None:
+        await _replace_message(call, "❌ Подписка не найдена.", reply_markup=kb.back_button())
+        return
+    r = await load_more_posts(sub, pages=1)
+    if r["empty"]:
+        summary = "📭 Больше постов по этим тегам не найдено"
+    else:
+        summary = f"⬇ Догружено {r['added']} постов"
+    items = await gs_repo.list_new_posts(target, limit=15)
+    text = f"🆕 <b>Новые посты подписки #{target}</b> ({len(items)})\n\n{summary}"
+    await _replace_message(call, text, reply_markup=kb.gelbooru_seen_list(items, sub_id=target, can_load_more=True))
 
 
 @router.callback_query(F.data.startswith("gb:seen_card:"))

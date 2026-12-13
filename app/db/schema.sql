@@ -153,6 +153,10 @@ CREATE TABLE IF NOT EXISTS tag_subscriptions (
     -- При нажатии «Отправить» в карточке поста используется эта очередь
     -- (не нужно каждый раз выбирать). NULL = всегда спрашивать (старое поведение).
     default_queue_id         INTEGER,
+    -- v0.4.76: счётчик backfill — сколько «старых» страниц gelbooru (pid)
+    -- уже догружено кнопкой «⬇ Загрузить ещё». Регулярный чек всегда берёт
+    -- pid=0 (самые новые); backfill идёт по pid >= backfill_pid при limit=100.
+    backfill_pid             INTEGER NOT NULL DEFAULT 0,
     last_checked_at          DATETIME,
     last_notified_at         DATETIME,                       -- когда последний раз шло уведомление
     is_active                INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0,1)),

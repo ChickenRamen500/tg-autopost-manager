@@ -2518,6 +2518,9 @@ async def page_gelbooru(
     queues = await queues_repo.list_queues(active_only=True)
     blacklist = await gs_repo.list_blacklist_tags() if tab == "blacklist" else []
 
+    # Есть ли активные подписки (кнопка «⬇ Загрузить ещё» на вкладке «Новые посты»)
+    subs_any = bool(await subs_repo.list_subscriptions(active_only=True))
+
     ctx = {
         "request": request,
         "active_page": "gelbooru",
@@ -2533,6 +2536,7 @@ async def page_gelbooru(
         "subs": subs,
         "queues": queues,
         "blacklist": blacklist,
+        "subs_any": subs_any,
     }
     return templates.TemplateResponse(request, "pages/gelbooru.html", ctx)
 
@@ -2679,6 +2683,56 @@ async def web_gelbooru_sub_check(
     return RedirectResponse(
         url="/gelbooru?tab=subs&msg=" + _qs(f"Проверено: {new_count} новых постов"), status_code=303
     )
+
+
+@router.post("/web/gelbooru/subs/{sub_id}/more")
+async def web_gelbooru_sub_more(
+    sub_id: int,
+    request: Request,
+    pages: str = Form("1"),
+    back_to: str = Form("subs"),
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """⬇ Догрузка СТАРЫХ постов подписки (backfill, v0.4.76).
+
+    sub_id=0 — по всем активным подпискам. pages — сколько страниц (по 100
+    постов) загрузить за раз. back_to — куда вернуться: 'subs' | 'new'.
+    """
+    from app.repositories import subscriptions as subs_repo
+    from app.services.gelbooru_subscriptions import load_more_all_subscriptions, load_more_posts
+
+    try:
+        n_pages = max(1, min(int(float(pages)), 10))
+    except (ValueError, TypeError):
+        n_pages = 1
+    if back_to not in ("subs", "new"):
+        back_to = "subs"
+
+    def _back(msg: str) -> RedirectResponse:
+        if back_to == "new":
+            sub_q = f"&sub_id={sub_id}" if sub_id > 0 else ""
+            return RedirectResponse(url="/gelbooru?tab=new" + sub_q + "&msg=" + _qs(msg), status_code=303)
+        return RedirectResponse(url="/gelbooru?tab=subs&msg=" + _qs(msg), status_code=303)
+
+    if sub_id == 0:
+        r = await load_more_all_subscriptions(pages=n_pages)
+        log.info("web: gelbooru backfill все подписки +%d постов (user=%s)", r["added"], _user)
+        if r["added"] == 0 and r["errors"]:
+            return _back("Ошибка загрузки (gelbooru API)")
+        if r["added"] == 0:
+            return _back("Старее постов не найдено (по всем подпискам)")
+        return _back(f"Догружено {r['added']} старых постов по {r['subs']} подпискам")
+
+    sub = await subs_repo.get_subscription(sub_id)
+    if sub is None:
+        return _back(f"Подписка #{sub_id} не найдена")
+    r = await load_more_posts(sub, pages=n_pages)
+    log.info("web: gelbooru backfill #%s +%d постов (user=%s)", sub_id, r["added"], _user)
+    if r["error"]:
+        return _back(f"Ошибка загрузки: {r['error']}")
+    if r["empty"]:
+        return _back("Больше постов по этим тегам не найдено (дошли до конца)")
+    return _back(f"Догружено {r['added']} старых постов (страниц: {r['pages_loaded']})")
 
 
 @router.post("/web/gelbooru/seen/{seen_id}/send")

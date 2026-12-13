@@ -144,6 +144,8 @@ async def _run_migrations(db: aiosqlite.Connection) -> None:
         ("tag_subscriptions", "notify_interval_minutes", "ALTER TABLE tag_subscriptions ADD COLUMN notify_interval_minutes INTEGER NOT NULL DEFAULT 60 CHECK(notify_interval_minutes >= 0)"),
         ("tag_subscriptions", "last_notified_at", "ALTER TABLE tag_subscriptions ADD COLUMN last_notified_at DATETIME"),
         ("tag_subscriptions", "default_queue_id", "ALTER TABLE tag_subscriptions ADD COLUMN default_queue_id INTEGER"),
+        # v0.4.76: счётчик backfill-страниц gelbooru (кнопка «⬇ Загрузить ещё»)
+        ("tag_subscriptions", "backfill_pid", "ALTER TABLE tag_subscriptions ADD COLUMN backfill_pid INTEGER NOT NULL DEFAULT 0"),
         # H6: started_at в task_queue — момент ЗАХВАТА задачи worker'ом.
         # Stale-проверка теперь использует started_at, а не created_at (которое
         # равно времени постановки в очередь и приводит к ложному stale-сбросу
