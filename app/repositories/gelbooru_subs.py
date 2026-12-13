@@ -239,6 +239,50 @@ async def find_by_post_and_subscription(subscription_id: int, post_id: int) -> d
     return _row_to_seen(row) if row else None
 
 
+async def mark_seen_sent_by_match(
+    post_pk: int,
+    *,
+    post_id: int | None = None,
+    source_url: str | None = None,
+    file_unique_id: str | None = None,
+) -> int:
+    """Помечает НОВЫЕ seen-посты, совпадающие с внешним posts-постом, как 'sent'.
+
+    Синхронизация расширение ↔ веб (v0.4.77): пост, отправленный из
+    Chrome-расширения (quick_add/quick_add_upload), раньше не трогал
+    gelbooru_seen_posts — тот же файл продолжал висеть «новым» на вкладке
+    «Новые посты» и в боте, хотя уже был в очереди. Теперь quick_add,
+    создав posts-пост, помечает совпадающие seen-посты (по gelbooru post_id,
+    file_url или md5) как 'sent' со ссылкой на этот пост.
+
+    Совпадение — любое из условий (OR), помечаются только status='new'.
+    Возвращает число помеченных строк.
+    """
+    conds: list[str] = []
+    params: list[Any] = []
+    if post_id is not None:
+        conds.append("post_id = ?")
+        params.append(post_id)
+    if source_url:
+        conds.append("source_url = ?")
+        params.append(source_url)
+    if file_unique_id:
+        conds.append("file_unique_id = ?")
+        params.append(file_unique_id)
+    if not conds:
+        return 0
+    db = get_db()
+    cur = await db.execute(
+        "UPDATE gelbooru_seen_posts SET status = 'sent', post_pk = ?, reviewed_at = CURRENT_TIMESTAMP "
+        f"WHERE status = 'new' AND ({' OR '.join(conds)})",
+        (post_pk, *params),
+    )
+    await db.commit()
+    changed = cur.rowcount
+    await cur.close()
+    return max(0, changed)
+
+
 def _row_to_seen(row: Any) -> dict[str, Any]:
     d = dict(row)
     d["tags"] = _parse_tags(d.get("tags"))

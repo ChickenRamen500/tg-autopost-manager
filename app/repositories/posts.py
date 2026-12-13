@@ -816,6 +816,36 @@ async def find_by_source(source_type: str, source_id: str) -> list[dict[str, Any
     return [_row_to_post(r) for r in rows]
 
 
+async def find_gelbooru_by_file_url(file_url: str) -> dict[str, Any] | None:
+    """Ищет существующий пост gelbooru с этим file_url (v0.4.77, синхронизация).
+
+    Расширение (quick_add) кладёт file_url в source_id и source_url при
+    source_type='gelbooru.com'; веб-отправка send_seen_post_to_queue создаёт
+    source_type='gelbooru' c source_url=file_url. Поиск по обоим вариантам
+    source_type и обоим полям находит пост, уже добавленный другой стороной,
+    чтобы не качать и не отправлять файл дважды.
+
+    Статусы 'failed'/'duplicate' не учитываются (мёртвые посты — файл можно
+    добавить заново). Возвращает пост или None.
+    """
+    if not file_url:
+        return None
+    db = get_db()
+    cur = await db.execute(
+        """
+        SELECT * FROM posts
+        WHERE source_type IN ('gelbooru', 'gelbooru.com')
+          AND (source_url = ? OR source_id = ?)
+          AND status NOT IN ('failed', 'duplicate')
+        ORDER BY id ASC LIMIT 1
+        """,
+        (file_url, file_url),
+    )
+    row = await cur.fetchone()
+    await cur.close()
+    return _row_to_post(row) if row else None
+
+
 async def count_by_status(status: str) -> int:
     db = get_db()
     cur = await db.execute("SELECT COUNT(*) AS c FROM posts WHERE status = ?", (status,))

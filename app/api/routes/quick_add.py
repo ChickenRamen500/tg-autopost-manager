@@ -107,6 +107,24 @@ def _guess_file_type(url: str) -> str:
     return "document"
 
 
+async def _sync_gelbooru_seen(
+    post_pk: int, page_url: str | None, media_url: str | None, file_md5: str | None = None,
+) -> None:
+    """Гасит gelbooru seen-посты, совпадающие с постом из расширения (v0.4.77).
+
+    Не роняет вызывающего при любой ошибке — синхронизация не критична для
+    основного потока (пост уже создан).
+    """
+    try:
+        from app.services.gelbooru_subscriptions import sync_seen_posts_from_external
+
+        await sync_seen_posts_from_external(
+            post_pk, page_url=page_url, media_url=media_url, file_md5=file_md5,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("gelbooru seen sync (пост #%s) не удался: %s", post_pk, e)
+
+
 def _normalize_site(site: str | None, page_url: str) -> str:
     """source_type поста: нормализованный идентификатор источника.
 
@@ -179,6 +197,9 @@ async def quick_add(body: QuickAddRequest, request: Request) -> dict[str, Any]:
         existing = await posts_repo.find_by_source(source_type, media_url)
         if existing:
             p = existing[0]
+            # v0.4.77: расширение ↔ веб — этот же файл мог «висеть» новым в
+            # подписках gelbooru; гасим его, чтобы он не показывался снова.
+            await _sync_gelbooru_seen(p["id"], body.url, media_url)
             return {
                 "success": True,
                 "duplicate": True,
@@ -222,6 +243,8 @@ async def quick_add(body: QuickAddRequest, request: Request) -> dict[str, Any]:
     except Exception as e:  # noqa: BLE001
         log.warning("apply_queue_video_policy(#%s): %s", post_id, e)
     log.info("quick_add: пост #%s (%s) → очередь '%s'", post_id, source_type, queue_name)
+    # v0.4.77: расширение ↔ веб — гасим совпадающие seen-посты gelbooru
+    await _sync_gelbooru_seen(post_id, body.url, media_url)
     return {
         "success": True,
         "post_id": post_id,
@@ -281,6 +304,9 @@ async def quick_add_upload(
     existing = await posts_repo.find_by_file_unique_id(file_unique_id)
     if existing:
         p = existing[0]
+        # v0.4.77: расширение ↔ веб — этот же файл мог «висеть» новым в
+        # подписках gelbooru; гасим его, чтобы он не показывался снова.
+        await _sync_gelbooru_seen(p["id"], url, media_url=None, file_md5=digest)
         return {
             "success": True,
             "duplicate": True,
@@ -394,6 +420,10 @@ async def quick_add_upload(
         await ingest_archive(post_id)
     except Exception as e:  # noqa: BLE001 — архивация не критична
         log.warning("quick_add_upload: архивация поста #%s не удалась: %s", post_id, e)
+
+    # v0.4.77: расширение ↔ веб — гасим совпадающие seen-посты gelbooru
+    # (md5 загруженного файла = md5 из API gelbooru)
+    await _sync_gelbooru_seen(post_id, url, media_url=None, file_md5=digest)
 
     message = (
         f"Пост #{post_id} — возможен дубликат, проверьте во «Входящих»"

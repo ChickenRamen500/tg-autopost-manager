@@ -2786,6 +2786,82 @@ async def web_gelbooru_seen_skip(
     return _redirect_back(request)
 
 
+@router.post("/web/gelbooru/seen/batch-send")
+async def web_gelbooru_seen_batch_send(
+    request: Request,
+    seen_ids: list[str] = Form(...),
+    queue_id: str = Form("0"),
+    album: str | None = Form(None),
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """Массовая отправка выбранных чекбоксами seen-постов (v0.4.77).
+
+    album=on: посты объединяются в альбомы (по 10 — лимит Telegram
+    send_media_group) с общим media_group_id; scheduler отправит их одним
+    сообщением, если у очереди включены «Групп. альбомы» (group_albums).
+    Без album — каждый пост отдельным сообщением, как одиночная кнопка.
+    """
+    from app.services.gelbooru_subscriptions import send_seen_posts_batch
+
+    try:
+        qid = int(queue_id)
+    except (ValueError, TypeError):
+        qid = 0
+    use_album = _checkbox(album)
+
+    ids: list[int] = []
+    for raw in seen_ids[:500]:
+        try:
+            ids.append(int(str(raw).strip()))
+        except (ValueError, TypeError):
+            continue  # мусорные id игнорируем — пачку не роняем
+
+    def _back(msg: str) -> RedirectResponse:
+        return RedirectResponse(url="/gelbooru?tab=new&msg=" + _qs(msg), status_code=303)
+
+    if not ids:
+        return _back("Ничего не выбрано — отметьте посты чекбоксами")
+
+    if use_album and qid == 0:
+        return _back("Для альбома выберите конкретную очередь (не «Входящие»)")
+
+    try:
+        r = await send_seen_posts_batch(ids, queue_id=None if qid == 0 else qid, album=use_album)
+    except ValueError as e:
+        return _back(str(e))
+    except Exception as e:  # noqa: BLE001
+        log.exception("web: gelbooru batch-send: %s", e)
+        return _back(f"Ошибка массовой отправки: {e}")
+
+    sent, skipped, albums = len(r["sent"]), r["skipped"], r["albums"]
+    label = f"очередь #{qid}" if qid else "Входящие"
+    if sent == 0:
+        return _back("Не отправлено ни одного поста (уже обработаны или без URL)")
+
+    if use_album:
+        msg = f"Отправлено {sent} постов как {albums} альбом(ов) → {label} — worker скачает файлы"
+        # Подсказка: альбом уйдёт одним сообщением только при group_albums
+        try:
+            q = await queues_repo.get_queue(qid)
+            if q is not None and not q.get("group_albums"):
+                msg += (
+                    f". Внимание: в очереди «{q['name']}» выключены «Групп. альбомы» — "
+                    f"посты уйдут по одному; включите опцию в свойствах очереди"
+                )
+        except Exception as e:  # noqa: BLE001
+            log.warning("web: batch-send group_albums check: %s", e)
+    else:
+        msg = f"Отправлено {sent} постов → {label} — worker скачает файлы"
+    if skipped:
+        msg += f" (пропущено: {skipped} — уже обработаны)"
+
+    log.info(
+        "web: gelbooru batch-send — %d постов → %s (album=%s, альбомов %d, пропущено %d, user=%s)",
+        sent, label, use_album, albums, skipped, _user,
+    )
+    return _back(msg)
+
+
 @router.post("/web/gelbooru/blacklist/add")
 async def web_gelbooru_blacklist_add(
     request: Request,
