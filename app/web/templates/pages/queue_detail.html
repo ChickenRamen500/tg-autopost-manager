@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "macros.html" import status_badge, file_type_icon, source_icon, source_link %}
+{% from "macros.html" import status_badge, file_type_icon, source_icon, source_link, row_preview_attr %}
 {% from "partials/queue_form.html" import queue_form %}
 
 {% block title %}Очередь «{{ queue.name }}» — TG Media Queue Bot{% endblock %}
@@ -80,8 +80,9 @@
 </div>
 
 <div class="card">
-    <div class="card-header">
-        <i class="bi bi-images"></i> Посты очереди ({{ posts|length }})
+    <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-1">
+        <span><i class="bi bi-images"></i> Посты очереди ({{ posts|length }})</span>
+        <span class="small text-muted">Наведите курсор на # / Тип / Источник — миниатюра медиа</span>
     </div>
     <div class="card-body p-0">
         {% if posts %}
@@ -100,10 +101,10 @@
                 </thead>
                 <tbody>
                     {% for p in posts %}
-                    <tr id="post-{{ p.id }}" style="scroll-margin-top: 1rem;">
-                        <td>{{ p.id }}</td>
-                        <td>{{ file_type_icon(p.file_type) }} {{ p.file_type }}</td>
-                        <td>{{ source_icon(p.source_type) }} {{ p.source_type }}
+                    <tr id="post-{{ p.id }}" style="scroll-margin-top: 1rem;" {{ row_preview_attr(p.preview) }}>
+                        <td class="tgq-preview-zone">{{ p.id }}</td>
+                        <td class="tgq-preview-zone">{{ file_type_icon(p.file_type) }} {{ p.file_type }}</td>
+                        <td class="tgq-preview-zone">{{ source_icon(p.source_type) }} {{ p.source_type }}
                             {{ source_link(p) }}
                         </td>
                         <td>

@@ -16,8 +16,9 @@
 
 <p class="text-muted small">
     Просмотр медиа-файлов. Выберите файлы → добавьте в очередь (по одному или как альбом).
-    Отправленные файлы помечаются галочкой и по умолчанию скрываются; их можно
-    переместить в папку <code>sent/</code> кнопкой ниже.
+    Файлы, уже добавленные в систему (в очереди/входящих) или отправленные, помечаются
+    бейджем и по умолчанию скрываются; отправленные можно переместить в папку
+    <code>sent/</code> кнопкой ниже.
 </p>
 
 {# Панель инструментов: корень, сортировка, вид #}
@@ -57,7 +58,7 @@
 
     <div class="form-check form-switch ms-2">
         <input class="form-check-input" type="checkbox" role="switch" id="hide-sent" checked>
-        <label class="form-check-label small" for="hide-sent">Скрывать отправленные</label>
+        <label class="form-check-label small" for="hide-sent">Скрывать в очереди и отправленные</label>
     </div>
 
     <button class="btn btn-sm btn-outline-secondary" id="mkdir-btn" title="Создать папку в текущей директории">
@@ -372,20 +373,24 @@
         // Files — уже отфильтрованы и нарезаны по страницам НА СЕРВЕРЕ (v0.4.74)
         filesList.innerHTML = "";
         const visibleFiles = data.files;
-        const hiddenSent = hideSent ? (data.sent_count || 0) : 0;
+        // v0.4.79: скрыто = отправленные + находящиеся в очередях/входящих
+        const hiddenCount = (data.sent_count || 0) + (data.queued_count || 0);
+        const hiddenSent = hideSent ? hiddenCount : 0;
 
         // Кнопка «В sent/»: активна, если в текущей папке есть отправленные файлы
+        // (только реально отправленные — не «в очереди»)
         const sentInDir = data.sent_count || 0;
+        const queuedInDir = data.queued_count || 0;
         sentCountEl.textContent = sentInDir;
         moveSentBtn.disabled = sentInDir === 0;
 
         if (visibleFiles.length === 0) {
             fileCount.textContent = data.total === 0
-                ? (sentInDir ? `0 файлов (отправлено: ${sentInDir})` : "0 файлов")
+                ? (hiddenCount ? `0 файлов (в системе: ${hiddenCount})` : "0 файлов")
                 : `${data.total} файлов`;
             if ((data.directories || []).length === 0) {
-                emptyFolderText.textContent = (sentInDir > 0)
-                    ? "Все медиа-файлы этой папки уже отправлены и скрыты. Нажмите «В sent/», чтобы переместить их в папку отправленных, или включите показ отправленных."
+                emptyFolderText.textContent = (hiddenCount > 0)
+                    ? `Все медиа-файлы этой папки уже добавлены (${queuedInDir} в очереди, ${sentInDir} отправлено) и скрыты. Включите показ, чтобы увидеть их снова; отправленные можно переместить кнопкой «В sent/».`
                     : "Нет медиа-файлов.";
                 emptyFolder.classList.remove("d-none");
                 renderPagination(data);
@@ -394,7 +399,7 @@
                 return;
             }
         } else {
-            fileCount.textContent = `${data.total} файлов` + (hiddenSent > 0 ? ` (отправлено в папке: ${hiddenSent})` : "");
+            fileCount.textContent = `${data.total} файлов` + (hiddenSent > 0 ? ` (скрыто: ${hiddenSent})` : "");
             filesSectionEl.classList.remove("d-none");
         }
 
@@ -507,13 +512,21 @@
         orderBadge.style.cssText = "top:.4rem;left:.4rem;z-index:3;" + LF_BADGE_CSS;
         card.appendChild(orderBadge);
 
-        // Бейдж «отправлено»: существует sent-пост с этим file_path
+        // Бейдж «в системе» (v0.4.79): отправлено (sent-пост) или в очереди
+        // (пост есть, но ещё не отправлен — очередь/входящие/обработка/failed)
         if (f.sent) {
             const badge = document.createElement("span");
             badge.className = "position-absolute bottom-0 start-0 m-1 badge bg-success";
             badge.style.fontSize = "0.65rem";
             badge.title = "Файл уже отправлен в TG (есть пост со статусом sent)";
             badge.innerHTML = '<i class="bi bi-check2-circle"></i> отправлено';
+            card.appendChild(badge);
+        } else if (f.queued) {
+            const badge = document.createElement("span");
+            badge.className = "position-absolute bottom-0 start-0 m-1 badge bg-info text-dark";
+            badge.style.fontSize = "0.65rem";
+            badge.title = "Файл уже добавлен (есть пост в очереди или входящих) — не отправлен";
+            badge.innerHTML = '<i class="bi bi-hourglass-split"></i> в очереди';
             card.appendChild(badge);
         }
 
@@ -552,12 +565,18 @@
         check.innerHTML = '<i class="bi bi-check-circle-fill text-success fs-5 d-none"></i>';
         row.appendChild(check);
 
-        // Бейдж «отправлено»
+        // Бейдж «в системе» (v0.4.79)
         if (f.sent) {
             const badge = document.createElement("span");
             badge.className = "badge bg-success flex-shrink-0";
             badge.title = "Файл уже отправлен в TG (есть пост со статусом sent)";
             badge.innerHTML = '<i class="bi bi-check2-circle"></i> отправлено';
+            row.appendChild(badge);
+        } else if (f.queued) {
+            const badge = document.createElement("span");
+            badge.className = "badge bg-info text-dark flex-shrink-0";
+            badge.title = "Файл уже добавлен (есть пост в очереди или входящих) — не отправлен";
+            badge.innerHTML = '<i class="bi bi-hourglass-split"></i> в очереди';
             row.appendChild(badge);
         }
 

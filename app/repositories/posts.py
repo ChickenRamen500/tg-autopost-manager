@@ -222,6 +222,28 @@ async def get_sent_file_paths() -> list[str]:
     return [r["file_path"] for r in rows]
 
 
+async def get_queued_file_paths() -> list[str]:
+    """Пути к файлам постов, которые ЕЩЁ НЕ ОТПРАВЛЕНЫ (v0.4.79).
+
+    Статусы new/downloading/pending/failed/duplicate/possible_duplicate —
+    пост существует в системе и ссылается на файл: файл «занят» (в очереди,
+    во Входящих, ждёт обработки, упал с ошибкой или помечен дубликатом).
+    Для файлового браузера: скрываем из веба не только отправленное,
+    но и добавленное в очередь — раньше такие файлы показывались снова
+    и их можно было повторно добавить (дубликат поста).
+
+    Возвращает уникальные непустые file_path.
+    """
+    db = get_db()
+    cur = await db.execute(
+        "SELECT DISTINCT file_path FROM posts WHERE status != 'sent'"
+        " AND file_path IS NOT NULL AND file_path != ''"
+    )
+    rows = await cur.fetchall()
+    await cur.close()
+    return [r["file_path"] for r in rows]
+
+
 async def repoint_file_path(old_path: str, new_path: str) -> int:
     """Перепривязывает все посты со старого пути файла на новый.
 

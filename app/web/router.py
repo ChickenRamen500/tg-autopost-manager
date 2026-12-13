@@ -202,6 +202,10 @@ async def page_queue_detail(
         raise HTTPException(status_code=404, detail=f"Очередь #{queue_id} не найдена")
     posts = await posts_repo.list_queue_posts(queue_id, limit=100)
     await _attach_duplicate_refs(posts)  # ссылки «похож на #N» для дубликатов
+    # v0.4.79: hover-превью постов — как во Входящих/Архиве/Постах
+    # (data-preview → панель с миниатюрой при наведении на # / Тип / Источник).
+    for p in posts:
+        p["preview"] = _preview_entry(p)
     pending = await queues_repo.count_pending(queue_id)
     channels = await channels_repo.list_channels(active_only=False)
     ctx = {
@@ -631,16 +635,23 @@ async def web_local_files_list(
       sort — сортировка: name (по умолч.), size, type, modified
       page — номер страницы (1-based)
       per_page — файлов на странице (12..120, по умолч. 60)
-      hide_sent — "1" (по умолч.) не отдавать отправленные файлы
+      hide_sent — "1" (по умолч.) не отдавать файлы, уже добавленные в систему:
+        скрываются не только отправленные (status='sent', как раньше), но и
+        находящиеся в очередях/входящих (v0.4.79: файлы «в очереди» больше не
+        показываются повторно — раньше их можно было добавить ещё раз и
+        получить дубликат поста)
 
     ПАГИНАЦИЯ (фидбек: папка с сотнями видео вешала вкладку — рендерер
     Chrome умирал с RESULT_CODE_HUNG, сотни <video preload=metadata> грузили
     метаданные одновременно). Теперь:
-      - фильтр «скрыть отправленные» выполняется НА СЕРВЕРЕ (страницы
+      - фильтр «скрыть добавленные» выполняется НА СЕРВЕРЕ (страницы
         стабильны, тумблер перезапрашивает список);
       - файлы нарезаются по страницам, клиенту приходит только текущая;
       - sent_files — относительные пути ВСЕХ отправленных файлов папки
         (кнопка «В sent/» не зависит от фильтра/страницы), sent_count — их число;
+        queued_count — сколько файлов папки ждут в очередях/входящих (для
+        подписи «скрыто: N»); кнопка «В sent/» по-прежнему двигает ТОЛЬКО
+        реально отправленные файлы (status='sent');
       - total/total_pages — для кнопок пагинации.
     Папки не пагинируются (их обычно немного) — отдаются целиком.
     """
@@ -663,12 +674,22 @@ async def web_local_files_list(
     if not target.is_dir():
         raise HTTPException(status_code=404, detail=f"Директория не найдена: {path}")
 
-    # Пути файлов отправленных постов — для пометки "sent" в браузере.
+    # Пути файлов отправленных постов — для пометки "sent" в браузере
+    # (и гейт для «В sent/»: двигаем только реально отправленные файлы).
     sent_paths: set[str] = set()
     try:
         sent_paths = {str(Path(p).resolve()) for p in await posts_repo.get_sent_file_paths()}
     except Exception:  # noqa: BLE001 — БД недоступна: браузер должен работать без пометок
         log.warning("web: не удалось получить sent-пути для local_files list", exc_info=True)
+
+    # v0.4.79: пути файлов постов, которые ещё не отправлены (очереди/входящие/
+    # обработка/failed/дубликаты) — такие файлы тоже «заняты» системой:
+    # помечаем и скрываем, чтобы их нельзя было добавить повторно.
+    queued_paths: set[str] = set()
+    try:
+        queued_paths = {str(Path(p).resolve()) for p in await posts_repo.get_queued_file_paths()}
+    except Exception:  # noqa: BLE001 — БД недоступна: браузер должен работать без пометок
+        log.warning("web: не удалось получить queued-пути для local_files list", exc_info=True)
 
     directories = []
     files = []
@@ -690,6 +711,10 @@ async def web_local_files_list(
                     is_sent = (
                         str(abs_resolved) in sent_paths or str(entry.resolve()) in sent_paths
                     )
+                    # v0.4.79: файл занят постом, который ещё не отправлен
+                    is_queued = (
+                        str(abs_resolved) in queued_paths or str(entry.resolve()) in queued_paths
+                    )
                     files.append({
                         "name": entry.name,
                         "size": stat.st_size,
@@ -698,6 +723,7 @@ async def web_local_files_list(
                         "relative_path": rel,
                         "modified": stat.st_mtime,
                         "sent": is_sent,
+                        "queued": is_queued,
                     })
     except PermissionError:
         raise HTTPException(status_code=403, detail="Нет доступа к директории") from None
@@ -719,10 +745,12 @@ async def web_local_files_list(
         directories.sort(key=lambda d: d["name"].lower(), reverse=reverse)
 
     # --- v0.4.74: серверный фильтр + пагинация ---
+    # (v0.4.79: фильтр скрывает и отправленные, и находящиеся в очереди)
     sent_count = sum(1 for f in files if f["sent"])
+    queued_count = sum(1 for f in files if f["queued"])
     sent_files = [f["relative_path"] for f in files if f["sent"]][:5000]
     if hide_sent.strip().lower() not in ("0", "false", "no", "off"):
-        files = [f for f in files if not f["sent"]]
+        files = [f for f in files if not f["sent"] and not f["queued"]]
 
     total = len(files)
     per_page = max(12, min(int(per_page or 60), 120))
@@ -754,6 +782,7 @@ async def web_local_files_list(
         "total_pages": total_pages,
         "sent_count": sent_count,
         "sent_files": sent_files,
+        "queued_count": queued_count,
     }
 
 
