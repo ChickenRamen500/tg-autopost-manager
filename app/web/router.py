@@ -2441,7 +2441,9 @@ async def web_settings_save(
 # gelbooru_blacklist_tags), действия те же сервисы — бот и веб не конфликтуют.
 # ---------------------------------------------------------------------------
 
-GELBOORU_PER_PAGE = 30
+# v0.4.78: сколько карточек «Новых постов» на странице — селект 50/75/100.
+GELBOORU_PER_PAGE_DEFAULT = 50
+GELBOORU_PER_PAGE_CHOICES = (50, 75, 100)
 
 
 async def _gelbooru_admin_user_id() -> int | None:
@@ -2472,19 +2474,25 @@ async def page_gelbooru(
     tab: str = "new",
     page: int = 1,
     sub_id: int | None = None,
+    per_page: int = GELBOORU_PER_PAGE_DEFAULT,
     msg: str | None = None,
     _user: str = Depends(verify_web_user),
 ) -> Any:
     """Страница «Gelbooru» (v0.4.75): новые посты, подписки, blacklist.
 
     ?tab=new|subs|blacklist, ?page= — пагинация новых постов,
-    ?sub_id= — фильтр новых постов по подписке, ?msg= — флеш-сообщение.
+    ?sub_id= — фильтр новых постов по подписке, ?msg= — флеш-сообщение,
+    ?per_page= — карточек на странице (v0.4.78, 50/75/100; мусор → 50).
     """
     from app.repositories import gelbooru_subs as gs_repo
     from app.repositories import subscriptions as subs_repo
 
     if tab not in ("new", "subs", "blacklist"):
         tab = "new"
+    # v0.4.78: размер страницы приходит из селекта тулбара; не-число или
+    # значение вне списка → дефолт (мусорный ?per_page=999 не раздует страницу)
+    if per_page not in GELBOORU_PER_PAGE_CHOICES:
+        per_page = GELBOORU_PER_PAGE_DEFAULT
 
     new_total = await gs_repo.count_new_posts_all()
     sent_total = await gs_repo.count_sent_posts_all()
@@ -2496,11 +2504,11 @@ async def page_gelbooru(
     page = max(1, page)
     if tab == "new":
         seen_total = new_total if sub_id is None else await gs_repo.count_new_posts(sub_id)
-        pages = max(1, math.ceil(seen_total / GELBOORU_PER_PAGE))
+        pages = max(1, math.ceil(seen_total / per_page))
         page = max(1, min(page, pages))
         seen = await gs_repo.list_new_posts_all(
-            limit=GELBOORU_PER_PAGE,
-            offset=(page - 1) * GELBOORU_PER_PAGE,
+            limit=per_page,
+            offset=(page - 1) * per_page,
             subscription_id=sub_id,
         )
 
@@ -2533,6 +2541,8 @@ async def page_gelbooru(
         "seen_total": seen_total,
         "page": page,
         "pages": pages,
+        "per_page": per_page,
+        "per_page_choices": GELBOORU_PER_PAGE_CHOICES,
         "subs": subs,
         "queues": queues,
         "blacklist": blacklist,
@@ -2859,6 +2869,43 @@ async def web_gelbooru_seen_batch_send(
         "web: gelbooru batch-send — %d постов → %s (album=%s, альбомов %d, пропущено %d, user=%s)",
         sent, label, use_album, albums, skipped, _user,
     )
+    return _back(msg)
+
+
+@router.post("/web/gelbooru/seen/batch-skip")
+async def web_gelbooru_seen_batch_skip(
+    request: Request,
+    seen_ids: list[str] = Form(...),
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """Массовый скип seen-постов, выбранных чекбоксами (v0.4.78).
+
+    Кнопка «Пропустить выбранные (N)» в тулбаре — скипнуть сразу несколько,
+    не тыкая «Пропустить» на каждой карточке. Идемпотентно по каждому посту:
+    уже обработанные (status != 'new') молча игнорируются, мусорные id — тоже;
+    пачка не падает. Возвращает msg «Пропущено N из M».
+    """
+    from app.repositories import gelbooru_subs as gs_repo
+
+    ids: list[int] = []
+    for raw in seen_ids[:500]:
+        try:
+            ids.append(int(str(raw).strip()))
+        except (ValueError, TypeError):
+            continue  # мусорные id игнорируем — пачку не роняем
+
+    def _back(msg: str) -> RedirectResponse:
+        return RedirectResponse(url="/gelbooru?tab=new&msg=" + _qs(msg), status_code=303)
+
+    if not ids:
+        return _back("Ничего не выбрано — отметьте посты чекбоксами")
+
+    skipped = 0
+    for seen_id in ids:
+        if await gs_repo.mark_ignored(seen_id):
+            skipped += 1
+    msg = f"Пропущено {skipped} из {len(ids)} выбранных"
+    log.info("web: gelbooru batch-skip — %d из %d (user=%s)", skipped, len(ids), _user)
     return _back(msg)
 
 

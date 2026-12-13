@@ -38,6 +38,14 @@
         </select>
     </div>
 
+    <select class="form-select form-select-sm" id="per-page-select" style="width: auto;"
+            title="Сколько карточек показывать на странице"
+            aria-label="Сколько карточек показывать на странице">
+        <option value="50">50</option>
+        <option value="75">75</option>
+        <option value="100">100</option>
+    </select>
+
     <div class="btn-group btn-group-sm">
         <button class="btn btn-outline-secondary active" id="view-grid" title="Сетка">
             <i class="bi bi-grid"></i>
@@ -194,8 +202,37 @@
     let lastData = null;                 // последний ответ /list — для перерендера без перезапроса
     let hideSent = localStorage.getItem("lf_hide_sent") !== "0";  // по умолчанию — скрывать
     let currentPage = 1;
-    const PER_PAGE = 60;                 // v0.4.74: файлов на странице (остальное — пагинация)
+    // v0.4.78: сколько карточек на странице — селект 50/75/100 в тулбаре,
+    // выбор запоминается в localStorage (lf_per_page). Раньше было 60 навсегда.
+    let perPage = 50;
+    {
+        const saved = parseInt(localStorage.getItem("lf_per_page"), 10);
+        if (saved === 50 || saved === 75 || saved === 100) perPage = saved;
+    }
     const selectedFiles = new Set();
+
+    // v0.4.78: ПОРЯДОК ВЫДЕЛЕНИЯ С НОМЕРАМИ.
+    // Set сохраняет порядок добавления → порядок загрузки в очередь = порядок
+    // кликов по карточкам (Array.from(selectedFiles) на отправке). Номер на
+    // карточке показывает позицию в этом порядке; при снятии выбора с
+    // «средней» карточки номера ПЕРЕСЧИТЫВАЮТСЯ — пропусков (1/2/3/5/6/7) нет.
+    function renumberSelection() {
+        const order = Array.from(selectedFiles);
+        document.querySelectorAll(".file-card").forEach(c => {
+            const badge = c.querySelector(".lf-order-badge");
+            if (!badge) return;
+            const idx = order.indexOf(c.dataset.path);
+            if (idx >= 0) {
+                badge.textContent = String(idx + 1);
+                badge.style.display = "inline-block";
+            } else {
+                badge.style.display = "none";
+            }
+        });
+    }
+    const LF_BADGE_CSS = "min-width:1.3rem;height:1.3rem;padding:0 .32rem;border-radius:.7rem;" +
+        "background:#0d6efd;color:#fff;font-size:.75rem;font-weight:700;line-height:1.3rem;" +
+        "text-align:center;display:none;";
 
     // v0.4.74: ЛЕНИВЫЕ миниатюры видео — <video preload=metadata> грузит
     // метаданные при появлении в вьюпорте (IntersectionObserver), а не все
@@ -291,7 +328,7 @@
         errorMsg.classList.add("d-none");
         emptyFolder.classList.add("d-none");
         try {
-            const r = await fetch(`/web/local_files/list?path=${encodeURIComponent(path)}&root=${currentRoot}&sort=${currentSort}&page=${currentPage}&per_page=${PER_PAGE}&hide_sent=${hideSent ? "1" : "0"}`);
+            const r = await fetch(`/web/local_files/list?path=${encodeURIComponent(path)}&root=${currentRoot}&sort=${currentSort}&page=${currentPage}&per_page=${perPage}&hide_sent=${hideSent ? "1" : "0"}`);
             if (!r.ok) { const d = await r.json().catch(()=>({})); throw new Error(d.detail || `HTTP ${r.status}`); }
             const data = await r.json();
             lastData = data;
@@ -463,6 +500,13 @@
         check.innerHTML = '<i class="bi bi-check-circle-fill text-success fs-4 d-none"></i>';
         card.appendChild(check);
 
+        // v0.4.78: номер порядка выделения (верхний левый угол карточки) —
+        // в каком порядке файлы уйдут в очередь при «Добавить»
+        const orderBadge = document.createElement("span");
+        orderBadge.className = "lf-order-badge position-absolute";
+        orderBadge.style.cssText = "top:.4rem;left:.4rem;z-index:3;" + LF_BADGE_CSS;
+        card.appendChild(orderBadge);
+
         // Бейдж «отправлено»: существует sent-пост с этим file_path
         if (f.sent) {
             const badge = document.createElement("span");
@@ -497,6 +541,12 @@
         info.innerHTML = `<span class="fw-semibold">${f.name}</span> <small class="text-muted ms-2">${fmtSize(f.size)} · ${fmtDate(f.modified)}</small>`;
         row.appendChild(info);
 
+        // v0.4.78: номер порядка выделения перед галочкой
+        const orderBadge = document.createElement("span");
+        orderBadge.className = "lf-order-badge flex-shrink-0";
+        orderBadge.style.cssText = LF_BADGE_CSS;
+        row.appendChild(orderBadge);
+
         const check = document.createElement("span");
         check.className = "flex-shrink-0";
         check.innerHTML = '<i class="bi bi-check-circle-fill text-success fs-5 d-none"></i>';
@@ -525,6 +575,7 @@
             card.classList.add("border-primary", "border-2");
             check.querySelector("i").classList.remove("d-none");
         }
+        renumberSelection();   // v0.4.78: номера пересчитались без пропусков
         updateActionBar();
     }
 
@@ -545,6 +596,7 @@
                 c.querySelector("i.bi-check-circle-fill")?.classList.remove("d-none");
             }
         });
+        renumberSelection();
         updateActionBar();
     };
     $("deselect-all").onclick = () => {
@@ -553,9 +605,19 @@
             c.classList.remove("border-primary", "border-2", "active");
             c.querySelector("i.bi-check-circle-fill")?.classList.add("d-none");
         });
+        renumberSelection();
         updateActionBar();
     };
     sortSelect.onchange = () => { currentSort = sortSelect.value; navigateTo(currentPath, undefined, 1); };
+    // v0.4.78: размер страницы — селект 50/75/100, запоминается в localStorage
+    const perPageSelect = $("per-page-select");
+    perPageSelect.value = String(perPage);
+    perPageSelect.onchange = () => {
+        const v = parseInt(perPageSelect.value, 10);
+        perPage = (v === 50 || v === 75 || v === 100) ? v : 50;
+        localStorage.setItem("lf_per_page", String(perPage));
+        navigateTo(currentPath, undefined, 1);
+    };
     rootSelect.onchange = () => { currentRoot = parseInt(rootSelect.value); navigateTo("", currentRoot, 1); };
     hideSentToggle.onchange = () => {
         hideSent = hideSentToggle.checked;

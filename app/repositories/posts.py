@@ -399,10 +399,15 @@ async def get_next_pending(queue_id: int, *, shuffle: bool = False) -> dict[str,
     доступным сейчас (отправлять по позиции очереди).
     """
     db = get_db()
+    # v0.4.78: id ASC — тайбрейкер к created_at. SQLite CURRENT_TIMESTAMP имеет
+    # разрешение до секунды: пачка постов, созданная одним махом (batch-send
+    # gelbooru, local_files «Добавить»), получает ОДИНАКОВЫЙ created_at, и без
+    # тайбрейкера порядок выдачи внутри такой пачки не определён — а он важен:
+    # посты должны уходить в порядке выделения на странице (в порядке создания).
     order = (
         "ORDER BY RANDOM()"
         if shuffle
-        else "ORDER BY scheduled_time IS NOT NULL, scheduled_time ASC, created_at ASC"
+        else "ORDER BY scheduled_time IS NOT NULL, scheduled_time ASC, created_at ASC, id ASC"
     )
     cur = await db.execute(
         f"""

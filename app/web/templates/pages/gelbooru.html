@@ -5,11 +5,21 @@
 
 {% block extra_head %}
 <style>
+    /* v0.4.78: contain вместо cover — раньше миниатюры ОБРЕЗАЛИСЬ сверху и снизу,
+       теперь вся картинка видна целиком (вписана в область) */
     .tgq-gb-thumb { height: 190px; background: var(--bs-tertiary-bg); overflow: hidden;
                     display: flex; align-items: center; justify-content: center; }
-    .tgq-gb-thumb img { width: 100%; height: 100%; object-fit: cover; }
+    .tgq-gb-thumb img { width: 100%; height: 100%; object-fit: contain; }
     .tgq-gb-tags { font-size: .72rem; line-height: 1.25; max-height: 3.9em; overflow: hidden; }
     .tgq-gb-code { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle; }
+    /* v0.4.78: номер порядка выделения рядом с чекбоксом (пересчитывается
+       при снятии выбора — пропусков в нумерации не остаётся) */
+    .tgq-gb-check-badge { position: absolute; top: .5rem; left: 1.85rem; z-index: 3;
+                          min-width: 1.25rem; height: 1.25rem; padding: 0 .3rem;
+                          border-radius: .65rem; background: #0d6efd; color: #fff;
+                          font-size: .72rem; font-weight: 700; line-height: 1.25rem;
+                          text-align: center; display: none; box-shadow: 0 0 0 2px #fff; }
+    .tgq-gb-check-badge.show { display: inline-block; }
 </style>
 {% endblock %}
 
@@ -35,7 +45,7 @@
 
 <ul class="nav nav-tabs mb-3" id="gb-tabs" role="tablist">
     <li class="nav-item">
-        <a class="nav-link {% if tab == 'new' %}active{% endif %}" href="/gelbooru?tab=new">
+        <a class="nav-link {% if tab == 'new' %}active{% endif %}" href="/gelbooru?tab=new&per_page={{ per_page }}">
             <i class="bi bi-images"></i> Новые посты
             {% if new_total %}<span class="badge text-bg-warning ms-1">{{ new_total }}</span>{% endif %}
         </a>
@@ -57,12 +67,13 @@
 {% if sub_id %}
 <div class="alert alert-light border py-2 small">
     Показаны посты подписки #{{ sub_id }}.
-    <a href="/gelbooru?tab=new">Показать по всем подпискам</a>.
+    <a href="/gelbooru?tab=new&per_page={{ per_page }}">Показать по всем подпискам</a>.
 </div>
 {% endif %}
 
 {% if seen %}
-{# v0.4.77: тулбар массовой отправки (чекбоксы на карточках ниже) #}
+{# v0.4.77: тулбар массовой отправки (чекбоксы на карточках ниже);
+   v0.4.78: + «Пропустить выбранные», + размер страницы (50/75/100) #}
 <div class="card mb-2 border-0 shadow-none" style="background:transparent;">
     <div class="card-body p-2 d-flex flex-wrap align-items-center gap-2">
         <button type="button" class="btn btn-sm btn-outline-secondary" id="gb-select-all">
@@ -76,7 +87,7 @@
             {% endfor %}
         </select>
         <button type="button" class="btn btn-sm btn-primary" id="gb-batch-send" disabled
-                title="Каждый пост — отдельным сообщением (как кнопка на карточке)">
+                title="Каждый пост — отдельным сообщением, в порядке выделения (цифры на чекбоксах)">
             <i class="bi bi-send"></i> Отправить выбранные
             <span class="badge text-bg-light ms-1" id="gb-batch-count">0</span>
         </button>
@@ -85,7 +96,20 @@
             <i class="bi bi-collection"></i> Альбомом
             <span class="badge text-bg-secondary ms-1" id="gb-album-count">0</span>
         </button>
-        <span class="small text-muted">Альбом: до 10 постов одним сообщением, нужен включённый «Групп. альбомы» в очереди</span>
+        <button type="button" class="btn btn-sm btn-warning" id="gb-batch-skip" disabled
+                title="Пропустить все выбранные посты сразу (не отправлять)">
+            <i class="bi bi-skip-forward-fill"></i> Пропустить выбранные
+            <span class="badge text-bg-dark ms-1" id="gb-skip-count">0</span>
+        </button>
+        <select id="gb-per-page" class="form-select form-select-sm" style="width:auto"
+                aria-label="Сколько карточек показывать на странице"
+                title="Сколько карточек показывать на странице">
+            {% for n in per_page_choices %}
+            <option value="{{ n }}" {% if n == per_page %}selected{% endif %}>{{ n }}</option>
+            {% endfor %}
+        </select>
+        <span class="small text-muted">на странице</span>
+        <span class="small text-muted w-100">Цифра у чекбокса — порядковый номер выделения: посты отправляются в этом порядке.</span>
     </div>
 </div>
 <div class="row g-3">
@@ -96,6 +120,7 @@
                 <input class="form-check-input tgq-gb-check position-absolute" type="checkbox" value="{{ s.id }}"
                        style="top:.45rem;left:.45rem;width:1.2rem;height:1.2rem;box-shadow:0 0 0 2px #fff;"
                        aria-label="Выбрать пост gelbooru #{{ s.post_id }} для массовой отправки">
+                <span class="tgq-gb-check-badge" data-for="{{ s.id }}" aria-hidden="true"></span>
                 <img src="/web/gelbooru/preview?seen_id={{ s.id }}" alt="Превью поста Gelbooru #{{ s.post_id }}"
                      loading="lazy"
                      onerror="this.onerror=null;this.replaceWith(Object.assign(document.createElement('i'),{className:'bi bi-image text-secondary fs-1'}));">
@@ -117,25 +142,17 @@
                     <span class="badge bg-secondary">{{ s.rating or '—' }}</span>
                     {% endif %}
                 </div>
-                <div class="small text-muted">Подписка <a href="/gelbooru?tab=new&amp;sub_id={{ s.subscription_id }}">#{{ s.subscription_id }}</a></div>
+                <div class="small text-muted">Подписка <a href="/gelbooru?tab=new&amp;sub_id={{ s.subscription_id }}&amp;per_page={{ per_page }}">#{{ s.subscription_id }}</a></div>
                 {% if s.tags %}
                 <div class="tgq-gb-tags text-muted mt-1" title="{{ s.tags | join(', ') }}">{{ s.tags[:12] | join(', ') }}{% if s.tags | length > 12 %} +{{ s.tags | length - 12 }}{% endif %}</div>
                 {% endif %}
+                {# v0.4.78: выбор очереди и кнопка «Отправить» с карточек убраны —
+                   всё это есть в тулбаре сверху (селект очереди + «Отправить
+                   выбранные»). Осталась только заметная жёлтая кнопка «Пропустить». #}
                 <div class="d-flex gap-1 mt-auto pt-2">
-                    <form method="post" action="/web/gelbooru/seen/{{ s.id }}/send" class="d-flex gap-1 flex-grow-1">
-                        <select name="queue_id" class="form-select form-select-sm" aria-label="Куда отправить">
-                            <option value="0">Входящие</option>
-                            {% for q in queues %}
-                            <option value="{{ q.id }}">{{ q.name }}</option>
-                            {% endfor %}
-                        </select>
-                        <button type="submit" class="btn btn-sm btn-primary flex-shrink-0" title="Отправить в очередь (worker скачает файл)">
-                            <i class="bi bi-send"></i>
-                        </button>
-                    </form>
-                    <form method="post" action="/web/gelbooru/seen/{{ s.id }}/skip" class="flex-shrink-0">
-                        <button type="submit" class="btn btn-sm btn-outline-secondary" title="Пропустить пост">
-                            <i class="bi bi-skip-forward"></i>
+                    <form method="post" action="/web/gelbooru/seen/{{ s.id }}/skip" class="w-100">
+                        <button type="submit" class="btn btn-sm btn-warning w-100" title="Пропустить пост (не отправлять)">
+                            <i class="bi bi-skip-forward-fill"></i> Пропустить
                         </button>
                     </form>
                 </div>
@@ -144,7 +161,7 @@
     </div>
     {% endfor %}
 </div>
-{{ pagination_nav(page, pages, '/gelbooru', 'tab=new' ~ ('&sub_id=' ~ sub_id if sub_id else '') ~ '&') }}
+{{ pagination_nav(page, pages, '/gelbooru', 'tab=new' ~ ('&sub_id=' ~ sub_id if sub_id else '') ~ '&per_page=' ~ per_page ~ '&') }}
 {% else %}
 <div class="alert alert-light border">Новых постов нет — подпишитесь на теги во вкладке «Подписки», worker проверит их сам.</div>
 {% endif %}{% if sub_id or subs_any %}
@@ -244,7 +261,7 @@
                         <td>
                             {% if s.new_count %}
                             <a class="badge text-bg-warning text-decoration-none"
-                               href="/gelbooru?tab=new&amp;sub_id={{ s.id }}">{{ s.new_count }}</a>
+                               href="/gelbooru?tab=new&amp;sub_id={{ s.id }}&amp;per_page={{ per_page }}">{{ s.new_count }}</a>
                             {% else %}
                             <span class="badge text-bg-light border">0</span>
                             {% endif %}
@@ -262,7 +279,7 @@
                                 <button form="gb-edit-{{ s.id }}" type="submit" class="btn btn-sm btn-outline-primary" title="Сохранить интервалы и очередь">
                                     <i class="bi bi-save"></i>
                                 </button>
-                                <a class="btn btn-sm btn-outline-primary" href="/gelbooru?tab=new&amp;sub_id={{ s.id }}" title="Новые посты подписки">
+                                <a class="btn btn-sm btn-outline-primary" href="/gelbooru?tab=new&amp;sub_id={{ s.id }}&amp;per_page={{ per_page }}" title="Новые посты подписки">
                                     <i class="bi bi-images"></i>
                                 </a>
                                 <button form="gb-more-{{ s.id }}" type="submit" class="btn btn-sm btn-outline-primary"
@@ -369,14 +386,41 @@
     "use strict";
 
     // --- v0.4.77: чекбоксы → массовая отправка / альбом на вкладке «Новые посты» ---
+    // --- v0.4.78: ПОРЯДОК ВЫДЕЛЕНИЯ ---
+    // Раньше id собирались в DOM-порядке (querySelectorAll) — посты уходили
+    // «как лежат на странице», а не в порядке кликов. Теперь порядок кликов
+    // хранится в массиве selectionOrder: формы отправляются именно в нём.
+    // Рядом с каждым чекбоксом — бейдж с номером; при снятии выбора с
+    // «среднего» поста номера ПЕРЕСЧИТЫВАЮТСЯ (1..N без пропусков).
+    var selectionOrder = [];   // value чекбоксов (строки) в порядке выделения
+
     function selectedIds() {
-        return Array.prototype.slice.call(document.querySelectorAll(".tgq-gb-check:checked"))
-            .map(function (cb) { return cb.value; });
+        return selectionOrder.slice();
     }
+
+    function badgeFor(value) {
+        return document.querySelector('.tgq-gb-check-badge[data-for="' + value + '"]');
+    }
+
+    // Пересчитать номера: выделенному — позиция в selectionOrder (1-based),
+    // снятому — скрыть бейдж. Никаких «1/2/3/5/6/7» после снятия середины.
+    function renumber() {
+        document.querySelectorAll(".tgq-gb-check").forEach(function (cb) {
+            var badge = badgeFor(cb.value);
+            if (!badge) return;
+            var idx = selectionOrder.indexOf(cb.value);
+            if (cb.checked && idx >= 0) {
+                badge.textContent = String(idx + 1);
+                badge.classList.add("show");
+            } else {
+                badge.classList.remove("show");
+            }
+        });
+    }
+
     function updateBatchBar() {
-        var ids = selectedIds();
-        var n = ids.length;
-        ["gb-batch-send", "gb-batch-album"].forEach(function (id) {
+        var n = selectionOrder.length;
+        ["gb-batch-send", "gb-batch-album", "gb-batch-skip"].forEach(function (id) {
             var b = document.getElementById(id);
             if (b) b.disabled = n === 0;
         });
@@ -384,21 +428,46 @@
         if (c1) c1.textContent = String(n);
         var c2 = document.getElementById("gb-album-count");
         if (c2) c2.textContent = String(n);
+        var c3 = document.getElementById("gb-skip-count");
+        if (c3) c3.textContent = String(n);
         var label = document.querySelector("#gb-batch-count-label strong");
         if (label) label.textContent = String(n);
     }
+
     document.querySelectorAll(".tgq-gb-check").forEach(function (cb) {
-        cb.addEventListener("change", updateBatchBar);
+        cb.addEventListener("change", function () {
+            if (cb.checked) {
+                if (selectionOrder.indexOf(cb.value) < 0) selectionOrder.push(cb.value);
+            } else {
+                var i = selectionOrder.indexOf(cb.value);
+                if (i >= 0) selectionOrder.splice(i, 1);
+            }
+            renumber();
+            updateBatchBar();
+        });
     });
+
     var selectAll = document.getElementById("gb-select-all");
     if (selectAll) {
         selectAll.addEventListener("click", function () {
             var boxes = document.querySelectorAll(".tgq-gb-check");
             var anyUnchecked = Array.prototype.some.call(boxes, function (cb) { return !cb.checked; });
-            boxes.forEach(function (cb) { cb.checked = anyUnchecked; });
-            selectAll.innerHTML = anyUnchecked
-                ? '<i class="bi bi-square"></i> Снять все'
-                : '<i class="bi bi-check2-square"></i> Выбрать все';
+            if (anyUnchecked) {
+                // Дочекбоксы добираются В DOM-порядке и становятся ПОСЛЕ уже
+                // выбранных вручную — их номера не «прыгают».
+                boxes.forEach(function (cb) {
+                    if (!cb.checked) {
+                        cb.checked = true;
+                        selectionOrder.push(cb.value);
+                    }
+                });
+                selectAll.innerHTML = '<i class="bi bi-square"></i> Снять все';
+            } else {
+                boxes.forEach(function (cb) { cb.checked = false; });
+                selectionOrder = [];
+                selectAll.innerHTML = '<i class="bi bi-check2-square"></i> Выбрать все';
+            }
+            renumber();
             updateBatchBar();
         });
     }
@@ -415,7 +484,7 @@
         var albums = Math.ceil(ids.length / 10);
         var what = album
             ? ids.length + " пост(ов) одним альбомом" + (albums > 1 ? " (" + albums + " сообщений по 10)" : "")
-            : ids.length + " пост(ов) по отдельности";
+            : ids.length + " пост(ов) по отдельности, в порядке номеров (1.." + ids.length + ")";
         if (!confirm("Отправить " + what + "?")) return;
         var form = document.createElement("form");
         form.method = "post";
@@ -443,6 +512,25 @@
         form.submit();
     }
 
+    // v0.4.78: массовый скип выделенных — не тыкать «Пропустить» по одному
+    function submitSkip() {
+        var ids = selectedIds();
+        if (!ids.length) return;
+        if (!confirm("Пропустить " + ids.length + " выбранных пост(ов)? Они не будут отправлены.")) return;
+        var form = document.createElement("form");
+        form.method = "post";
+        form.action = "/web/gelbooru/seen/batch-skip";
+        ids.forEach(function (id) {
+            var inp = document.createElement("input");
+            inp.type = "hidden";
+            inp.name = "seen_ids";
+            inp.value = id;
+            form.appendChild(inp);
+        });
+        document.body.appendChild(form);
+        form.submit();
+    }
+
     var sendBtn = document.getElementById("gb-batch-send");
     if (sendBtn) {
         sendBtn.addEventListener("click", function () { submitBatch(false); });
@@ -450,6 +538,21 @@
     var albumBtn = document.getElementById("gb-batch-album");
     if (albumBtn) {
         albumBtn.addEventListener("click", function () { submitBatch(true); });
+    }
+    var skipBtn = document.getElementById("gb-batch-skip");
+    if (skipBtn) {
+        skipBtn.addEventListener("click", submitSkip);
+    }
+
+    // v0.4.78: размер страницы (50/75/100) — переход на 1-ю страницу
+    var perPageSel = document.getElementById("gb-per-page");
+    if (perPageSel) {
+        perPageSel.addEventListener("change", function () {
+            var base = "/gelbooru?tab=new&per_page=" + encodeURIComponent(perPageSel.value);
+            var subId = {{ (sub_id or 0) }};
+            if (subId) base += "&sub_id=" + subId;
+            window.location.href = base;
+        });
     }
     updateBatchBar();
 })();
