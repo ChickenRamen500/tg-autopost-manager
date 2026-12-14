@@ -52,23 +52,32 @@ async def add_seen_post(
     preview_url: str | None = None,
     tags: list[str] | str | None = None,
     rating: str | None = None,
+    status: str = "new",
+    post_pk: int | None = None,
 ) -> int | None:
-    """Добавляет пост в seen_posts со статусом 'new'.
+    """Добавляет пост в seen_posts (по умолчанию status='new').
 
     Если пост уже есть для этой подписки (UNIQUE(subscription_id, post_id)) —
     возвращаем None (идемпотентно, не дублируем). Иначе возвращаем id новой строки.
 
     file_unique_id — md5 из gelbooru (поле 'md5' в ответе API). Используется для
     кросс-подписочной дедупликации (один пост может быть найден по разным тегам).
+
+    v0.4.80: status/post_pk — пост может добавляться сразу как 'sent' со ссылкой
+    на существующий posts-пост (дедупликация _ingest_posts против posts-таблицы:
+    файл уже отправлен из расширения или из удалённой подписки — показывать его
+    «новым» нельзя, но строка в истории нужна: md5-дедуп для будущих подписок).
     """
     db = get_db()
     cur = await db.execute(
         """
         INSERT OR IGNORE INTO gelbooru_seen_posts
-            (subscription_id, post_id, file_unique_id, source_url, preview_url, tags, rating, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'new')
+            (subscription_id, post_id, file_unique_id, source_url, preview_url, tags, rating,
+             status, post_pk, reviewed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 'sent' THEN CURRENT_TIMESTAMP ELSE NULL END)
         """,
-        (subscription_id, post_id, file_unique_id, source_url, preview_url, _tags_to_json(tags), rating),
+        (subscription_id, post_id, file_unique_id, source_url, preview_url,
+         _tags_to_json(tags), rating, status, post_pk, status),
     )
     await db.commit()
     # cur.rowcount: 1 = вставлено, 0 = IGNORE (конфликт UNIQUE(subscription_id, post_id))

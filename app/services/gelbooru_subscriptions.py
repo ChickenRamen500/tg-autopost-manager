@@ -123,7 +123,16 @@ async def _ingest_posts(sub_id: int, posts: list[dict[str, Any]]) -> int:
     Общая логика для регулярного чека (check_subscription, pid=0) и backfill
     (load_more_posts, старые страницы): кросс-подписочная дедуп по md5 +
     внутриподписочная по post_id. Возвращает число реально добавленных постов.
+
+    v0.4.80: дедуп против posts-таблицы (find_gelbooru_existing). Файл мог быть
+    отправлен раньше из Chrome-расширения или из веба — в том числе из уже
+    УДАЛЁННОЙ подписки (её seen-строчки ушли по CASCADE, а posts-пост остался).
+    Такой пост НЕ показывается «новым»: seen-строка создаётся сразу со статусом
+    'sent' и ссылкой на существующий пост (история + md5-дедуп для будущих
+    подписок).
     """
+    from app.repositories import posts as posts_repo
+
     new_count = 0
     for raw_post in posts:
         try:
@@ -141,6 +150,31 @@ async def _ingest_posts(sub_id: int, posts: list[dict[str, Any]]) -> int:
 
         # Внутриподписочная дедупликация по post_id
         if await gs_repo.is_post_seen(sub_id, fields["post_id"]):
+            continue
+
+        # v0.4.80: файл уже в системе (расширение / другая, возможно удалённая,
+        # подписка) — гасим сразу как 'sent', «новым» не показываем
+        existing_post = await posts_repo.find_gelbooru_existing(
+            fields["post_id"],
+            fields["source_url"],
+            fields["file_unique_id"],
+        )
+        if existing_post is not None:
+            await gs_repo.add_seen_post(
+                subscription_id=sub_id,
+                post_id=fields["post_id"],
+                file_unique_id=fields["file_unique_id"],
+                source_url=fields["source_url"],
+                preview_url=fields["preview_url"],
+                tags=fields["tags"],
+                rating=fields["rating"],
+                status="sent",
+                post_pk=existing_post["id"],
+            )
+            log.info(
+                "_ingest_posts: sub #%s, пост %s уже в системе (пост #%s, %s) — помечен sent без показа",
+                sub_id, fields["post_id"], existing_post["id"], existing_post.get("source_type"),
+            )
             continue
 
         # Добавляем как новый
@@ -331,6 +365,15 @@ async def load_more_all_subscriptions(pages: int = 1) -> dict[str, int]:
 # (sync_seen_posts_from_external), а send_seen_post_to_queue перед созданием
 # поста ищет существующий пост с тем же file_url (find_gelbooru_by_file_url)
 # и линкуется к нему вместо дубля.
+#
+# v0.4.80 — третий фронт той же войны: рассинхрон в ОБРАТНУЮ сторону по
+# времени. Отправка из расширения гасит только УЖЕ СУЩЕСТВУЮЩИЕ seen-строки;
+# если подписка проверилась ПОЗЖЕ отправки — пост добавлялся как «новый»
+# (никто не смотрел назад в posts). Плюс пересекающиеся подписки: после
+# удаления подписки её seen-строки уходят CASCADE, а posts-пост остаётся —
+# новая подписка с теми же тегами показывала файл заново. Теперь _ingest_posts
+# перед показом сверяется с posts-таблицей (find_gelbooru_existing) и гасит
+# совпавшие сразу как 'sent'.
 # ---------------------------------------------------------------------------
 
 

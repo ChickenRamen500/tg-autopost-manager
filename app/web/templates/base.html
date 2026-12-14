@@ -13,7 +13,16 @@
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
     <!-- Кастомные стили. ?v= — cache-busting: без него браузер кэширует старую версию
          и «новые» фиксы не попадают до пользователю (жалобы на "фикс не работает"). -->
-    <link href="/static/css/style.css?v=20261119.1" rel="stylesheet">
+    <link href="/static/css/style.css?v=20261215.1" rel="stylesheet">
+    <script>
+        /* v0.4.80: сохранённое свёрнутое меню применяем ДО первой отрисовки
+           (в <head>) — иначе раскрытый сайдбар мигает при каждой загрузке */
+        try {
+            if (localStorage.getItem("tgq_sidebar_collapsed") === "1") {
+                document.documentElement.classList.add("tgq-sidebar-collapsed");
+            }
+        } catch (e) { /* приватный режим — просто без сохранения */ }
+    </script>
     {% block extra_head %}{% endblock %}
 </head>
 <body class="bg-body-tertiary">
@@ -32,45 +41,52 @@
     </nav>
 
     <div class="d-flex flex-grow-1">
-        <!-- Sidebar (desktop) -->
+        <!-- Sidebar (desktop) — v0.4.80: сворачивается до иконок (кнопка в шапке
+             сайдбара, состояние помнится в localStorage) — удобно на узких экранах,
+             где 220px меню отъедают слишком много места у контента -->
         <aside class="d-none d-lg-block sidebar bg-dark text-light">
-            <div class="sidebar-brand">
-                <i class="bi bi-robot"></i> TG Media Queue
+            <div class="sidebar-brand d-flex align-items-center gap-2">
+                <i class="bi bi-robot tgq-brand-icon"></i>
+                <span class="tgq-nav-label">TG Media Queue</span>
+                <button type="button" id="tgq-sidebar-toggle" class="btn btn-sm tgq-sidebar-toggle ms-auto"
+                        aria-label="Свернуть меню" title="Свернуть меню">
+                    <i class="bi bi-chevron-left"></i>
+                </button>
             </div>
             <nav class="nav flex-column">
-                <a class="nav-link {% if active_page == 'dashboard' %}active{% endif %}" href="/">
-                    <i class="bi bi-speedometer2"></i> Дашборд
+                <a class="nav-link {% if active_page == 'dashboard' %}active{% endif %}" href="/" title="Дашборд">
+                    <i class="bi bi-speedometer2"></i> <span class="tgq-nav-label">Дашборд</span>
                 </a>
-                <a class="nav-link {% if active_page == 'queues' %}active{% endif %}" href="/queues">
-                    <i class="bi bi-list-ol"></i> Очереди
+                <a class="nav-link {% if active_page == 'queues' %}active{% endif %}" href="/queues" title="Очереди">
+                    <i class="bi bi-list-ol"></i> <span class="tgq-nav-label">Очереди</span>
                 </a>
-                <a class="nav-link {% if active_page == 'inbox' %}active{% endif %}" href="/inbox">
-                    <i class="bi bi-inbox"></i> Входящие
+                <a class="nav-link {% if active_page == 'inbox' %}active{% endif %}" href="/inbox" title="Входящие">
+                    <i class="bi bi-inbox"></i> <span class="tgq-nav-label">Входящие</span>
                 </a>
-                <a class="nav-link {% if active_page == 'processing' %}active{% endif %}" href="/processing">
-                    <i class="bi bi-film"></i> Обработка видео
+                <a class="nav-link {% if active_page == 'processing' %}active{% endif %}" href="/processing" title="Обработка видео">
+                    <i class="bi bi-film"></i> <span class="tgq-nav-label">Обработка видео</span>
                 </a>
-                <a class="nav-link {% if active_page == 'sent' %}active{% endif %}" href="/sent">
-                    <i class="bi bi-check2-circle"></i> Архив
+                <a class="nav-link {% if active_page == 'sent' %}active{% endif %}" href="/sent" title="Архив">
+                    <i class="bi bi-check2-circle"></i> <span class="tgq-nav-label">Архив</span>
                 </a>
-                <a class="nav-link {% if active_page == 'posts' %}active{% endif %}" href="/posts">
-                    <i class="bi bi-images"></i> Посты
+                <a class="nav-link {% if active_page == 'posts' %}active{% endif %}" href="/posts" title="Посты">
+                    <i class="bi bi-images"></i> <span class="tgq-nav-label">Посты</span>
                 </a>
-                <a class="nav-link {% if active_page == 'gelbooru' %}active{% endif %}" href="/gelbooru">
-                    <i class="bi bi-cloud-download"></i> Gelbooru
+                <a class="nav-link {% if active_page == 'gelbooru' %}active{% endif %}" href="/gelbooru" title="Gelbooru">
+                    <i class="bi bi-cloud-download"></i> <span class="tgq-nav-label">Gelbooru</span>
                 </a>
-                <a class="nav-link {% if active_page == 'local_files' %}active{% endif %}" href="/local_files">
-                    <i class="bi bi-folder2-open"></i> Файлы
+                <a class="nav-link {% if active_page == 'local_files' %}active{% endif %}" href="/local_files" title="Файлы">
+                    <i class="bi bi-folder2-open"></i> <span class="tgq-nav-label">Файлы</span>
                 </a>
-                <a class="nav-link {% if active_page == 'routing' %}active{% endif %}" href="/routing">
-                    <i class="bi bi-signpost-split"></i> Маршрутизация
+                <a class="nav-link {% if active_page == 'routing' %}active{% endif %}" href="/routing" title="Маршрутизация">
+                    <i class="bi bi-signpost-split"></i> <span class="tgq-nav-label">Маршрутизация</span>
                 </a>
-                <a class="nav-link {% if active_page == 'channels' %}active{% endif %}" href="/channels">
-                    <i class="bi bi-broadcast"></i> Каналы
+                <a class="nav-link {% if active_page == 'channels' %}active{% endif %}" href="/channels" title="Каналы">
+                    <i class="bi bi-broadcast"></i> <span class="tgq-nav-label">Каналы</span>
                 </a>
             </nav>
             <div class="sidebar-footer">
-                <small class="text-secondary">v0.4.79-phase4 / ext 1.5.1</small>
+                <small class="text-secondary">v0.4.80-phase4 / ext 1.5.1</small>
             </div>
         </aside>
 
@@ -122,6 +138,12 @@
         </main>
     </div>
 
+    <!-- v0.4.80: кнопка «наверх» — появляется после прокрутки, всегда в левом
+         нижнем углу контентной области (на узких экранах — угол окна) -->
+    <button type="button" id="tgq-to-top" class="btn btn-dark tgq-to-top" aria-label="Наверх" title="Наверх">
+        <i class="bi bi-arrow-up"></i>
+    </button>
+
     <footer class="footer mt-auto bg-dark text-light py-2">
         <div class="container-fluid d-flex justify-content-between align-items-center small">
             <span><i class="bi bi-c-circle"></i> TG Media Queue Bot</span>
@@ -133,7 +155,7 @@
 <!-- Bootstrap bundle (с Popper для offcanvas/dropdowns). SRI убран по той же причине. -->
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"
         crossorigin="anonymous"></script>
-<script src="/static/js/app.js?v=20261119.1"></script>
+<script src="/static/js/app.js?v=20261215.1"></script>
 {% block extra_scripts %}{% endblock %}
 </body>
 </html>

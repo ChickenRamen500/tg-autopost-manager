@@ -873,6 +873,58 @@ async def find_gelbooru_by_file_url(file_url: str) -> dict[str, Any] | None:
     return _row_to_post(row) if row else None
 
 
+async def find_gelbooru_existing(
+    post_id: int,
+    file_url: str | None,
+    file_unique_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Ищет уже добавленный пост gelbooru по id/file_url/md5 (v0.4.80).
+
+    Дедупликация НА ВХОДЕ подписок (_ingest_posts): файл мог быть отправлен
+    раньше из Chrome-расширения (source_type='gelbooru.com', source_id=file_url)
+    или из веба (source_type='gelbooru', source_id=str(post_id),
+    source_url=file_url) — в том числе из уже УДАЛЁННОЙ подписки: её
+    seen-строчки удалены по CASCADE, а posts-пост остался, и без этой проверки
+    новая пересекающаяся подписка показывала бы тот же файл «новым».
+
+    Совпадение — любое из условий (OR):
+      - source_url == file_url (веб/расширение кладут file_url в source_url);
+      - source_id == file_url (расширение кладёт file_url в source_id);
+      - source_id == str(post_id) (веб кладёт gelbooru id в source_id);
+      - file_unique_id == md5 (worker посчитал md5 после скачивания);
+      - '/<md5>.' входит в source_url — имена файлов gelbooru = md5, это ловит
+        смену CDN-хоста (img1/img3) и query-параметры после расширения.
+
+    Статусы 'failed'/'duplicate' не считаются (мёртвый пост можно добавить
+    заново — подписка покажет файл ещё раз). Возвращает пост или None.
+    """
+    conds: list[str] = ["source_id = ?"]
+    params: list[Any] = [str(post_id)]
+    if file_url:
+        conds.append("source_url = ?")
+        params.append(file_url)
+        conds.append("source_id = ?")
+        params.append(file_url)
+    if file_unique_id:
+        conds.append("file_unique_id = ?")
+        params.append(file_unique_id)
+        # '<md5>.' в имени файла: /images/<2hex>/<md5>.<ext> — хост-независимо
+        conds.append("source_url LIKE ?")
+        params.append(f"%/{file_unique_id}.%")
+    db = get_db()
+    cur = await db.execute(
+        "SELECT * FROM posts "
+        "WHERE source_type IN ('gelbooru', 'gelbooru.com') "
+        "AND status NOT IN ('failed', 'duplicate') "
+        f"AND ({' OR '.join(conds)}) "
+        "ORDER BY id ASC LIMIT 1",
+        params,
+    )
+    row = await cur.fetchone()
+    await cur.close()
+    return _row_to_post(row) if row else None
+
+
 async def count_by_status(status: str) -> int:
     db = get_db()
     cur = await db.execute("SELECT COUNT(*) AS c FROM posts WHERE status = ?", (status,))

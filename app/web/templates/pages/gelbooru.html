@@ -20,6 +20,12 @@
                           font-size: .72rem; font-weight: 700; line-height: 1.25rem;
                           text-align: center; display: none; box-shadow: 0 0 0 2px #fff; }
     .tgq-gb-check-badge.show { display: inline-block; }
+    /* v0.4.80: панель массовых действий ПРИЛИПАЕТ к верхней границе окна —
+       не нужно скроллить вверх для отправки/пропуска выделенных постов.
+       Фон обязательно непрозрачный (карточки уезжают под панель). */
+    .tgq-sticky-bar { position: sticky; top: 0; z-index: 1020;
+                      background: var(--bs-card-bg, #fff);
+                      box-shadow: 0 2px 10px rgba(0, 0, 0, .09); }
 </style>
 {% endblock %}
 
@@ -73,8 +79,10 @@
 
 {% if seen %}
 {# v0.4.77: тулбар массовой отправки (чекбоксы на карточках ниже);
-   v0.4.78: + «Пропустить выбранные», + размер страницы (50/75/100) #}
-<div class="card mb-2 border-0 shadow-none" style="background:transparent;">
+   v0.4.78: + «Пропустить выбранные», + размер страницы (50/75/100);
+   v0.4.80: панель прилипает к верху окна (tgq-sticky-bar) — кнопки всегда
+   под рукой при скролле длинного списка карточек #}
+<div class="card mb-2 tgq-sticky-bar">
     <div class="card-body p-2 d-flex flex-wrap align-items-center gap-2">
         <button type="button" class="btn btn-sm btn-outline-secondary" id="gb-select-all">
             <i class="bi bi-check2-square"></i> Выбрать все
@@ -169,10 +177,27 @@
     <div class="card-body py-2 d-flex align-items-center gap-2 flex-wrap">
         <span class="small text-muted mb-0">
             <i class="bi bi-cloud-download"></i>
-            {% if sub_id %}Подписка #{{ sub_id }}: {% endif %}регулярная проверка находит только посты новее первой страницы — можно догрузить старые:
+            Догрузка старых постов — регулярная проверка находит только посты новее первой страницы:
         </span>
-        <form method="post" action="/web/gelbooru/subs/{{ sub_id or 0 }}/more" class="d-flex align-items-center gap-1">
+        {# v0.4.80: СЕЛЕКТ подписки — раньше кнопка без фильтра подписки молча
+           догружала старые посты ВСЕХ подписок сразу; теперь по умолчанию
+           берётся текущая подписка (или первая активная), «Все подписки» —
+           отдельный явный пункт в конце списка. #}
+        <form method="post" id="gb-more-form"
+              action="/web/gelbooru/subs/{{ sub_id or (active_subs[0].id if active_subs else 0) }}/more"
+              class="d-flex align-items-center gap-1 flex-wrap">
             <input type="hidden" name="back_to" value="new">
+            <input type="hidden" name="per_page" value="{{ per_page }}">
+            <select name="gb_more_sub" id="gb-more-sub" class="form-select form-select-sm"
+                    style="width:auto" aria-label="Какую подписку догрузить"
+                    title="Чью подписку догружать — «Все подписки» грузит сразу всех">
+                {% for s in active_subs %}
+                <option value="{{ s.id }}" {% if (sub_id and sub_id == s.id) or (not sub_id and loop.first) %}selected{% endif %}>
+                    #{{ s.id }}: {{ s.tags | join(' ') | truncate(40) }}
+                </option>
+                {% endfor %}
+                <option value="0">Все подписки</option>
+            </select>
             <select name="pages" class="form-select form-select-sm" style="width:auto" aria-label="Сколько страниц догрузить">
                 <option value="1">1 стр (~100)</option>
                 <option value="2">2 стр (~200)</option>
@@ -508,6 +533,9 @@
             a.value = "1";
             form.appendChild(a);
         }
+        // v0.4.80: размер страницы и фильтр подписки — чтобы после отправки
+        // редирект не сбрасывал их на дефолт (было: 100 → обратно 50)
+        appendBackParams(form);
         document.body.appendChild(form);
         form.submit();
     }
@@ -527,8 +555,32 @@
             inp.value = id;
             form.appendChild(inp);
         });
+        // v0.4.80: размер страницы и фильтр подписки — чтобы после скипа
+        // редирект не сбрасывал их на дефолт (было: 100 → обратно 50)
+        appendBackParams(form);
         document.body.appendChild(form);
         form.submit();
+    }
+
+    // v0.4.80: скрытые поля per_page + фильтр подписки для JS-форм действий —
+    // сервер кладёт их в редирект, выбор отображения больше не сбрасывается
+    function appendBackParams(form) {
+        var pp = document.getElementById("gb-per-page");
+        if (pp) {
+            var i = document.createElement("input");
+            i.type = "hidden";
+            i.name = "per_page";
+            i.value = pp.value;
+            form.appendChild(i);
+        }
+        var subId = {{ (sub_id or 0) }};
+        if (subId) {
+            var s = document.createElement("input");
+            s.type = "hidden";
+            s.name = "back_sub_id";
+            s.value = String(subId);
+            form.appendChild(s);
+        }
     }
 
     var sendBtn = document.getElementById("gb-batch-send");
@@ -544,15 +596,42 @@
         skipBtn.addEventListener("click", submitSkip);
     }
 
-    // v0.4.78: размер страницы (50/75/100) — переход на 1-ю страницу
+    // v0.4.80: селект подписки в карточке «Загрузить ещё» — action формы
+    // меняется под выбранный пункт (0 = все подписки, явный выбор)
+    var moreForm = document.getElementById("gb-more-form");
+    var moreSub = document.getElementById("gb-more-sub");
+    if (moreForm && moreSub) {
+        var syncMoreAction = function () {
+            moreForm.action = "/web/gelbooru/subs/" + moreSub.value + "/more";
+        };
+        syncMoreAction();
+        moreSub.addEventListener("change", syncMoreAction);
+        moreForm.addEventListener("submit", syncMoreAction);
+    }
+
+    // v0.4.78: размер страницы (50/75/100) — переход на 1-ю страницу;
+    // v0.4.80: выбор ЗАПОМИНАЕТСЯ (localStorage) и восстанавливается при
+    // заходе без ?per_page (сайдбар-ссылка /gelbooru, обновление после
+    // действий) — раньше выбор молча сбрасывался на 50
     var perPageSel = document.getElementById("gb-per-page");
     if (perPageSel) {
         perPageSel.addEventListener("change", function () {
+            try { localStorage.setItem("gb_per_page", perPageSel.value); } catch (e) { /* приватный режим */ }
             var base = "/gelbooru?tab=new&per_page=" + encodeURIComponent(perPageSel.value);
             var subId = {{ (sub_id or 0) }};
             if (subId) base += "&sub_id=" + subId;
             window.location.href = base;
         });
+        try {
+            var url = new URL(window.location.href);
+            if (!url.searchParams.has("per_page")) {
+                var saved = parseInt(localStorage.getItem("gb_per_page") || "", 10);
+                if (saved === 50 || saved === 75 || saved === 100) {
+                    url.searchParams.set("per_page", String(saved));
+                    window.location.replace(url.toString());
+                }
+            }
+        } catch (e) { /* localStorage/URL недоступны — остаёмся на дефолте */ }
     }
     updateBatchBar();
 })();

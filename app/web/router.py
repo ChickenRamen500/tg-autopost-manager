@@ -102,6 +102,15 @@ def _qs(text: str) -> str:
     return quote(str(text))
 
 
+def _int_or_none(raw: str | None) -> int | None:
+    """int из строки формы или None (v0.4.80 — фильтр подписки в редиректах)."""
+    try:
+        v = int(str(raw or "").strip())
+    except (ValueError, TypeError):
+        return None
+    return v if v > 0 else None
+
+
 async def _reload_scheduler_safe() -> None:
     """Перерегистрирует job'ы scheduler'а после изменения очередей.
 
@@ -2475,6 +2484,27 @@ GELBOORU_PER_PAGE_DEFAULT = 50
 GELBOORU_PER_PAGE_CHOICES = (50, 75, 100)
 
 
+def _gelbooru_pp(raw: str | int | None) -> int:
+    """Санитизация per_page из форм/URL: мусор → дефолт (v0.4.80).
+
+    Выбор размера страницы теперь пробрасывается через POST-редиректы
+    (отправка/скип/догрузка) — раньше он терялся и сбрасывался на 50.
+    """
+    try:
+        v = int(str(raw).strip())
+    except (ValueError, TypeError):
+        return GELBOORU_PER_PAGE_DEFAULT
+    return v if v in GELBOORU_PER_PAGE_CHOICES else GELBOORU_PER_PAGE_DEFAULT
+
+
+def _gelbooru_new_url(msg: str, per_page: int = GELBOORU_PER_PAGE_DEFAULT, sub_id: int | None = None) -> str:
+    """URL вкладки «Новые посты» с сохранением per_page и фильтра подписки (v0.4.80)."""
+    url = f"/gelbooru?tab=new&per_page={_gelbooru_pp(per_page)}"
+    if sub_id:
+        url += f"&sub_id={int(sub_id)}"
+    return url + "&msg=" + _qs(msg)
+
+
 async def _gelbooru_admin_user_id() -> int | None:
     """user_id для подписок, создаваемых из веба.
 
@@ -2555,8 +2585,14 @@ async def page_gelbooru(
     queues = await queues_repo.list_queues(active_only=True)
     blacklist = await gs_repo.list_blacklist_tags() if tab == "blacklist" else []
 
-    # Есть ли активные подписки (кнопка «⬇ Загрузить ещё» на вкладке «Новые посты»)
-    subs_any = bool(await subs_repo.list_subscriptions(active_only=True))
+    # Активные подписки (v0.4.80): карточка «⬇ Загрузить ещё» на вкладке
+    # «Новые посты» получила СЕЛЕКТ подписки — раньше без фильтра догружались
+    # старые посты сразу ВСЕХ подписок; теперь выбирается конкретная
+    # («Все подписки» — явный пункт в конце списка).
+    active_subs: list[dict[str, Any]] = []
+    if tab == "new":
+        active_subs = await subs_repo.list_subscriptions(active_only=True)
+    subs_any = bool(active_subs)
 
     ctx = {
         "request": request,
@@ -2576,6 +2612,7 @@ async def page_gelbooru(
         "queues": queues,
         "blacklist": blacklist,
         "subs_any": subs_any,
+        "active_subs": active_subs,
     }
     return templates.TemplateResponse(request, "pages/gelbooru.html", ctx)
 
@@ -2730,12 +2767,16 @@ async def web_gelbooru_sub_more(
     request: Request,
     pages: str = Form("1"),
     back_to: str = Form("subs"),
+    per_page: str = Form(""),
     _user: str = Depends(verify_web_user),
 ) -> RedirectResponse:
     """⬇ Догрузка СТАРЫХ постов подписки (backfill, v0.4.76).
 
-    sub_id=0 — по всем активным подпискам. pages — сколько страниц (по 100
-    постов) загрузить за раз. back_to — куда вернуться: 'subs' | 'new'.
+    sub_id=0 — по всем активным подпискам (теперь ЯВНЫЙ выбор в селекте
+    карточки, v0.4.80 — раньше без фильтра подписки кнопка молча грузила
+    всех). pages — сколько страниц (по 100 постов) загрузить за раз.
+    back_to — куда вернуться: 'subs' | 'new'. per_page — размер страницы
+    «Новых постов» (сохраняется в редиректе, v0.4.80).
     """
     from app.repositories import subscriptions as subs_repo
     from app.services.gelbooru_subscriptions import load_more_all_subscriptions, load_more_posts
@@ -2746,11 +2787,11 @@ async def web_gelbooru_sub_more(
         n_pages = 1
     if back_to not in ("subs", "new"):
         back_to = "subs"
+    pp = _gelbooru_pp(per_page)
 
     def _back(msg: str) -> RedirectResponse:
         if back_to == "new":
-            sub_q = f"&sub_id={sub_id}" if sub_id > 0 else ""
-            return RedirectResponse(url="/gelbooru?tab=new" + sub_q + "&msg=" + _qs(msg), status_code=303)
+            return RedirectResponse(url=_gelbooru_new_url(msg, per_page=pp, sub_id=sub_id if sub_id > 0 else None), status_code=303)
         return RedirectResponse(url="/gelbooru?tab=subs&msg=" + _qs(msg), status_code=303)
 
     if sub_id == 0:
@@ -2779,6 +2820,8 @@ async def web_gelbooru_seen_send(
     seen_id: int,
     request: Request,
     queue_id: str = Form("0"),
+    per_page: str = Form(""),
+    back_sub_id: str = Form(""),
     _user: str = Depends(verify_web_user),
 ) -> RedirectResponse:
     """Отправка seen-поста в очередь/Входящие (send_seen_post_to_queue)."""
@@ -2789,20 +2832,21 @@ async def web_gelbooru_seen_send(
     except (ValueError, TypeError):
         qid = 0
     target = None if qid == 0 else qid
+    back_sub = _int_or_none(back_sub_id)
     try:
         post_pk = await send_seen_post_to_queue(seen_id, queue_id=target)
     except Exception as e:  # noqa: BLE001
         log.exception("web: gelbooru send seen #%s: %s", seen_id, e)
-        return RedirectResponse(url="/gelbooru?tab=new&msg=" + _qs(f"Ошибка отправки: {e}"), status_code=303)
+        return RedirectResponse(url=_gelbooru_new_url(f"Ошибка отправки: {e}", per_page=per_page, sub_id=back_sub), status_code=303)
     if post_pk is None:
         return RedirectResponse(
-            url="/gelbooru?tab=new&msg=" + _qs("Не удалось отправить (пост уже обработан или нет URL)"),
+            url=_gelbooru_new_url("Не удалось отправить (пост уже обработан или нет URL)", per_page=per_page, sub_id=back_sub),
             status_code=303,
         )
     label = "Входящие" if target is None else f"очередь #{target}"
     log.info("web: gelbooru seen #%s → пост #%s (%s, user=%s)", seen_id, post_pk, label, _user)
     return RedirectResponse(
-        url="/gelbooru?tab=new&msg=" + _qs(f"Отправлено в {label} (пост #{post_pk}) — worker скачает файл"),
+        url=_gelbooru_new_url(f"Отправлено в {label} (пост #{post_pk}) — worker скачает файл", per_page=per_page, sub_id=back_sub),
         status_code=303,
     )
 
@@ -2831,6 +2875,8 @@ async def web_gelbooru_seen_batch_send(
     seen_ids: list[str] = Form(...),
     queue_id: str = Form("0"),
     album: str | None = Form(None),
+    per_page: str = Form(""),
+    back_sub_id: str = Form(""),
     _user: str = Depends(verify_web_user),
 ) -> RedirectResponse:
     """Массовая отправка выбранных чекбоксами seen-постов (v0.4.77).
@@ -2839,6 +2885,8 @@ async def web_gelbooru_seen_batch_send(
     send_media_group) с общим media_group_id; scheduler отправит их одним
     сообщением, если у очереди включены «Групп. альбомы» (group_albums).
     Без album — каждый пост отдельным сообщением, как одиночная кнопка.
+    per_page/back_sub_id — сохранение размера страницы и фильтра подписки
+    в редиректе (v0.4.80).
     """
     from app.services.gelbooru_subscriptions import send_seen_posts_batch
 
@@ -2847,6 +2895,7 @@ async def web_gelbooru_seen_batch_send(
     except (ValueError, TypeError):
         qid = 0
     use_album = _checkbox(album)
+    back_sub = _int_or_none(back_sub_id)
 
     ids: list[int] = []
     for raw in seen_ids[:500]:
@@ -2856,7 +2905,7 @@ async def web_gelbooru_seen_batch_send(
             continue  # мусорные id игнорируем — пачку не роняем
 
     def _back(msg: str) -> RedirectResponse:
-        return RedirectResponse(url="/gelbooru?tab=new&msg=" + _qs(msg), status_code=303)
+        return RedirectResponse(url=_gelbooru_new_url(msg, per_page=per_page, sub_id=back_sub), status_code=303)
 
     if not ids:
         return _back("Ничего не выбрано — отметьте посты чекбоксами")
@@ -2905,6 +2954,8 @@ async def web_gelbooru_seen_batch_send(
 async def web_gelbooru_seen_batch_skip(
     request: Request,
     seen_ids: list[str] = Form(...),
+    per_page: str = Form(""),
+    back_sub_id: str = Form(""),
     _user: str = Depends(verify_web_user),
 ) -> RedirectResponse:
     """Массовый скип seen-постов, выбранных чекбоксами (v0.4.78).
@@ -2912,7 +2963,8 @@ async def web_gelbooru_seen_batch_skip(
     Кнопка «Пропустить выбранные (N)» в тулбаре — скипнуть сразу несколько,
     не тыкая «Пропустить» на каждой карточке. Идемпотентно по каждому посту:
     уже обработанные (status != 'new') молча игнорируются, мусорные id — тоже;
-    пачка не падает. Возвращает msg «Пропущено N из M».
+    пачка не падает. Возвращает msg «Пропущено N из M». per_page/back_sub_id —
+    сохранение размера страницы и фильтра подписки в редиректе (v0.4.80).
     """
     from app.repositories import gelbooru_subs as gs_repo
 
@@ -2923,8 +2975,10 @@ async def web_gelbooru_seen_batch_skip(
         except (ValueError, TypeError):
             continue  # мусорные id игнорируем — пачку не роняем
 
+    back_sub = _int_or_none(back_sub_id)
+
     def _back(msg: str) -> RedirectResponse:
-        return RedirectResponse(url="/gelbooru?tab=new&msg=" + _qs(msg), status_code=303)
+        return RedirectResponse(url=_gelbooru_new_url(msg, per_page=per_page, sub_id=back_sub), status_code=303)
 
     if not ids:
         return _back("Ничего не выбрано — отметьте посты чекбоксами")

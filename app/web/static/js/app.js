@@ -347,6 +347,57 @@
         window.addEventListener('scroll', hidePanel, true);
     }
 
+    /**
+     * v0.4.80: сворачивание сайдбара до иконок (узкие экраны).
+     * Класс tgq-sidebar-collapsed живёт на <html> — его ставит инлайн-скрипт
+     * в <head> при загрузке (чтобы свёрнутое меню не мигало), здесь только
+     * переключение по кнопке и сохранение состояния в localStorage.
+     */
+    function setupSidebarToggle() {
+        var btn = document.getElementById('tgq-sidebar-toggle');
+        if (!btn) return;
+
+        function applyIcon(collapsed) {
+            var icon = btn.querySelector('i');
+            if (icon) icon.className = collapsed ? 'bi bi-chevron-right' : 'bi bi-chevron-left';
+            var title = collapsed ? 'Развернуть меню' : 'Свернуть меню';
+            btn.setAttribute('title', title);
+            btn.setAttribute('aria-label', title);
+        }
+
+        // синхронизируем кнопку с состоянием, которое мог поставить head-скрипт
+        applyIcon(document.documentElement.classList.contains('tgq-sidebar-collapsed'));
+
+        btn.addEventListener('click', function () {
+            var collapsed = document.documentElement.classList.toggle('tgq-sidebar-collapsed');
+            try {
+                localStorage.setItem('tgq_sidebar_collapsed', collapsed ? '1' : '0');
+            } catch (e) { /* приватный режим — состояние не сохраняем */ }
+            applyIcon(collapsed);
+        });
+    }
+
+    /**
+     * v0.4.80: кнопка «наверх» — левый нижний угол, появляется после прокрутки
+     * (в длинных списках не приходится тянуться к скроллбару/скроллить вручную).
+     */
+    function setupToTop() {
+        var btn = document.getElementById('tgq-to-top');
+        if (!btn) return;
+
+        function onScroll() {
+            if (window.scrollY > 300) btn.classList.add('show');
+            else btn.classList.remove('show');
+        }
+
+        window.addEventListener('scroll', onScroll, { passive: true });
+        onScroll();
+
+        btn.addEventListener('click', function () {
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+        });
+    }
+
     // Init
     document.addEventListener('DOMContentLoaded', function () {
         setupConfirmForms();
@@ -354,6 +405,8 @@
         showUrlToast();
         setupDropdownClippingFix();
         setupRowPreview();
+        setupSidebarToggle();
+        setupToTop();
     });
 
     // Экспорт для использования из консоли
