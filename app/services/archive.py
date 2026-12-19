@@ -264,13 +264,17 @@ def _is_photo_fallback_error(err: Exception | str) -> bool:
       - «too big for a photo» — файл > 10 МБ;
       - PHOTO_INVALID_DIMENSIONS — <320px / пропорции;
       - «can't use file of type Document as Photo» — большая картинка из ЛС
-        отправлена ФАЙЛОМ: file_id ссылается на документ, send_photo невозможен.
+        отправлена ФАЙЛОМ: file_id ссылается на документ, send_photo невозможен;
+      - IMAGE_PROCESS_FAILED (v0.4.85) — сервер не смог обработать формат
+        картинки (CMYK/16-bit PNG/экзотика): архивируем как document,
+        пост НЕ падает.
     """
     s = (err if isinstance(err, str) else str(err)).lower()
     return (
         "too big for a photo" in s
         or "photo_invalid_dimensions" in s
         or "can't use file of type document as photo" in s
+        or "image_process_failed" in s
     )
 
 

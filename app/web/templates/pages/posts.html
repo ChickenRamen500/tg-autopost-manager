@@ -16,7 +16,7 @@
 </div>
 
 {{ filter_panel("/posts", statuses_check, current_statuses, group_options, current_group,
-               sort_options, current_sort, current_dir) }}
+               sort_options, current_sort, current_dir, group_filter_items=group_filter_items) }}
 
 <p class="text-muted small">
     Все посты — и в очередях, и во Входящих, любые статусы. Показана страница {{ page }} из {{ pages }} (по {{ page_size }}).
@@ -88,6 +88,14 @@
                                   title="Повторить скачивание (для упавших с «Лимит попыток: Timeout/Сетевая ошибка при скачивании»)">
                                 <button type="submit" class="btn btn-sm btn-outline-warning" title="Повторить загрузку">
                                     <i class="bi bi-arrow-repeat"></i>
+                                </button>
+                            </form>
+                            {% endif %}
+                            {% if p.send_retryable %}
+                            <form method="post" action="/web/posts/{{ p.id }}/send_now" class="d-inline"
+                                  title="Повторить отправку: пост падал при ОТПРАВКЕ (файл уже скачан) — например «Telegram server says: file of size …». Медиа отправится в канал сразу.">
+                                <button type="submit" class="btn btn-sm btn-outline-primary" title="Повторить отправку">
+                                    <i class="bi bi-send"></i>
                                 </button>
                             </form>
                             {% endif %}

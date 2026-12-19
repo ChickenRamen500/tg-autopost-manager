@@ -17,7 +17,7 @@
 {% endif %}
 
 {{ filter_panel("/inbox", statuses_check, current_statuses, group_options, current_group,
-               sort_options, current_sort, current_dir,
+               sort_options, current_sort, current_dir, group_filter_items=group_filter_items,
                note='Во Входящих нет отправленных постов — чекбокс «Отправлен» здесь не показывается. Сортировка только по дате добавления: альбомы и посты ещё не отправлялись.') }}
 
 <p class="text-muted small">

@@ -91,7 +91,7 @@
         <span class="small text-muted">Наведите курсор на # / Тип / Источник — миниатюра медиа</span>
     </div>
     {{ filter_panel("/queues/" ~ queue.id, statuses_check, current_statuses, group_options, current_group,
-                   sort_options, current_sort, current_dir) }}
+                   sort_options, current_sort, current_dir, group_filter_items=group_filter_items) }}
     <div class="card-body p-0">
         {% if posts %}
         <div class="table-responsive">

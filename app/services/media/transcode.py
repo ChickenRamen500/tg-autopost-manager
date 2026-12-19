@@ -128,13 +128,20 @@ async def convert_video_to_mp4(file_path: str | Path, *, timeout: int = FFMPEG_T
     return str(dest)
 
 
-async def compress_photo_for_telegram(file_path: str | Path) -> str | None:
+async def compress_photo_for_telegram(file_path: str | Path, *, force: bool = False) -> str | None:
     """Пережимает фото в JPEG ≤ лимита Telegram (10 МБ) для send_photo.
 
     Вызывается scheduler'ом перед отправкой photo с размером > 10 МБ
     (ошибка «file of size ... is too big for a photo; the maximum size is
     10485760 bytes»). JPEG q=4 + длинная сторона ≤ 4096px обычно даёт
     1-3 МБ даже с 50 МБ PNG.
+
+    v0.4.85: force=True — пережимать ВСЕГДА, даже если файл уже ≤ 10 МБ.
+    Сценарий: Telegram отклонил фото ошибкой IMAGE_PROCESS_FAILED /
+    PHOTO_INVALID_DIMENSIONS — формат картинки сервер не принимает (CMYK,
+    16-bit PNG, экзотика), а размер при этом нормальный. Полное
+    перекодирование (ffmpeg: декод → JPEG q4, ≤4096px) даёт «чистый»
+    baseline JPEG, который сервер Telegram принимает.
 
     Returns:
         Путь к пережатому временному .jpg (рядом с оригиналом, имя
@@ -147,7 +154,7 @@ async def compress_photo_for_telegram(file_path: str | Path) -> str | None:
         return None
     if not ffmpeg_available():
         return None
-    if os.path.getsize(src) <= TELEGRAM_PHOTO_MAX_BYTES:
+    if os.path.getsize(src) <= TELEGRAM_PHOTO_MAX_BYTES and not force:
         return None  # уже в лимите — ничего не делаем
 
     dest = src.with_name(src.stem + "_tg.jpg")

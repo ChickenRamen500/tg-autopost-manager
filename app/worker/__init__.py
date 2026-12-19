@@ -42,8 +42,32 @@ from app.repositories import (
     task_queue as tq,
 )
 from app.services import runtime_settings as rt
+from app.services.parsers.xcom import XcomExtractError
 
 log = logging.getLogger("worker")
+
+
+def _xcom_error_hint(reason: str) -> str:
+    """Подсказка «что делать» к ошибке yt-dlp (v0.4.85).
+
+    X.com часто меняет API — старый yt-dlp перестаёт извлекать твиты
+    («перестал отправлять НЕКОТОРЫЕ видео»). Подсказка в last_error
+    подсказывает конкретное действие вместо безликого «не смог извлечь».
+    """
+    r = reason.lower()
+    if any(m in r for m in ("rate", "429", "too many requests")):
+        return " (X ограничил частоту запросов — подождите немного и нажмите ⟳ повторной загрузки)"
+    if any(m in r for m in ("login", "auth", "cookies", "sign in", "sensitive")):
+        return (
+            " (твит требует входа в X: положите cookies.txt в data/ и укажите"
+            " путь в XCOM_COOKIES_PATH, либо сохраните пост из браузера расширением)"
+        )
+    if "unsupported url" in r or "unable to extract" in r or "not found" in r:
+        return (
+            " (похоже, твит удалён/скрыт, либо устарел yt-dlp — обновите его:"
+            " Настройки → «Обновить yt-dlp» и повторите загрузку ⟳)"
+        )
+    return " (если твит открывается в браузере — обновите yt-dlp: Настройки → «Обновить yt-dlp» и повторите ⟳)"
 
 
 # ---------------------------------------------------------------------------
@@ -331,12 +355,25 @@ class Worker:
                 media_url = await self._extract_xcom_media_url(url, post_id)
             except _PermanentTaskError:
                 raise
+            except XcomExtractError as e:
+                # v0.4.85: yt-dlp упал с конкретной причиной (Rate-limited /
+                # Login required / Unsupported URL / …) — доносим её до
+                # last_error поста, иначе непонятно что делать. Раньше текст
+                # терялся и пост падал с безликим «не смог извлечь медиа».
+                reason = str(e).strip() or type(e).__name__
+                hint = _xcom_error_hint(reason)
+                raise _PermanentTaskError(
+                    f"Пост #{post_id}: yt-dlp не смог извлечь медиа из твита {url}: "
+                    f"{reason}{hint}"
+                ) from e
             except Exception as e:
                 raise _RetryableTaskError(f"yt-dlp extract failed для {url} (post #{post_id}): {e}") from e
 
             if not media_url:
                 raise _PermanentTaskError(
-                    f"Пост #{post_id}: yt-dlp не смог извлечь медиа из твита {url}"
+                    f"Пост #{post_id}: yt-dlp не смог извлечь медиа из твита {url} "
+                    "(медиа в твите не найдено — возможно, твит удалён или содержит только текст; "
+                    "если твит живой — обновите yt-dlp: Настройки → «Обновить yt-dlp»)"
                 )
             log.info("Worker: пост #%s — yt-dlp извлёк медиа: %s", post_id, media_url)
             url = media_url  # скачиваем прямую ссылку

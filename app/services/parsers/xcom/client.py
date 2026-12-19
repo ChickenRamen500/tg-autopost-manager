@@ -32,6 +32,17 @@ log = logging.getLogger("parsers.xcom")
 _XCOM_URL_PATTERN = "twitter.com/"  # покрывает x.com и twitter.com
 
 
+class XcomExtractError(RuntimeError):
+    """yt-dlp упал при извлечении твита (v0.4.85).
+
+    Раньше текст ошибки yt-dlp проглатывался (extract возвращал None) и
+    пост падал с безликим «yt-dlp не смог извлечь медиа из твита» —
+    нельзя было понять, что делать (обновить yt-dlp? добавить cookies?
+    твит удалён?). Теперь реальная причина (Rate-limited / Login required /
+    Unsupported URL / …) доносится до last_error поста.
+    """
+
+
 class XcomParser(BaseParser):
     """Парсер X.com через yt-dlp."""
 
@@ -73,18 +84,22 @@ class XcomParser(BaseParser):
 
         loop = asyncio.get_event_loop()
 
-        def _extract_sync() -> dict[str, Any] | None:
+        def _extract_sync() -> tuple[dict[str, Any] | None, str | None]:
+            # Возвращает (info, None) при успехе или (None, текст_ошибки).
+            # Текст ошибки дотаскивается наверх (v0.4.85) — раньше терялся.
             try:
                 import yt_dlp
 
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(tweet_url, download=False)
-                    return info
+                    return info, None
             except Exception as e:  # noqa: BLE001
-                log.warning("yt-dlp extract failed for %s: %s", tweet_url, e)
-                return None
+                return None, str(e)
 
-        info = await loop.run_in_executor(None, _extract_sync)
+        info, extract_err = await loop.run_in_executor(None, _extract_sync)
+        if extract_err:
+            log.warning("yt-dlp extract failed for %s: %s", tweet_url, extract_err)
+            raise XcomExtractError(extract_err)
         if not info:
             return None
 

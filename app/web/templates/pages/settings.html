@@ -260,4 +260,27 @@
     <a href="/settings" class="btn btn-outline-secondary">Сбросить форму</a>
 </div>
 </form>
+
+{# ============ Обслуживание: yt-dlp (v0.4.85) ============ #}
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-youtube"></i> yt-dlp (видео из X/Twitter)</div>
+    <div class="card-body">
+        <p class="mb-2">
+            Установленная версия: <strong>{{ ytdlp_version }}</strong>
+        </p>
+        <div class="form-text mb-3">
+            На что влияет: yt-dlp извлекает видео из твитов (x.com). X регулярно меняет
+            свой API, из-за чего старые версии перестают скачивать некоторые видео
+            («yt-dlp не смог извлечь медиа из твита»). Кнопка обновляет yt-dlp
+            в работающем контейнере до последней версии с PyPI — без пересборки
+            и перезапуска; повторная загрузка поста (кнопка ⟳) пойдёт уже новой
+            версией. После пересборки контейнера версия откатывается к образу.
+        </div>
+        <form method="post" action="/web/settings/update-ytdlp">
+            <button type="submit" class="btn btn-outline-primary" data-confirm="Обновить yt-dlp до последней версии с PyPI? (займёт до пары минут)">
+                <i class="bi bi-arrow-down-circle"></i> Обновить yt-dlp
+            </button>
+        </form>
+    </div>
+</div>
 {% endblock %}

@@ -71,6 +71,7 @@ from app.repositories import (
 from app.repositories import (
     task_queue as tq_repo,
 )
+from app.utils.source_groups import canonical_source_key
 from app.web.deps import verify_web_user
 
 log = logging.getLogger("web")
@@ -109,8 +110,35 @@ def _clean_statuses(values: list[str] | None) -> list[str]:
     return [v for v in (values or []) if v in POST_STATUSES]
 
 
+def _clean_group_filter(group_by: str, values: list[str] | None) -> list[str]:
+    """Валидация выбранных групп из query-string (?grp=a&grp=b) — v0.4.85.
+
+    Для source/type — ключи как есть (они приходят из БД через list_group_counts,
+    мусор просто ничего не на_match'ит). Для queue — только целые числа и 'none'.
+    """
+    vals = [str(v).strip() for v in (values or []) if str(v).strip()]
+    if group_by == "queue":
+        out: list[str] = []
+        for v in vals:
+            if v == "none":
+                out.append(v)
+            else:
+                try:
+                    out.append(str(int(v)))
+                except ValueError:
+                    continue
+        return out
+    return vals
+
+
 def _filters_qs(
-    statuses: list[str], group: str, sort: str, sdir: str, default_sort: str, default_dir: str
+    statuses: list[str],
+    group: str,
+    sort: str,
+    sdir: str,
+    default_sort: str,
+    default_dir: str,
+    group_filter: list[str] | None = None,
 ) -> str:
     """Query-string текущих фильтров (с финальным '&') для ссылок пагинации.
 
@@ -118,10 +146,13 @@ def _filters_qs(
     иначе со 2-й страницы фильтр «слетает» и пользователь видит нефильтрованный
     хвост. Значения, равные дефолту страницы, не пишутся — URL остаётся чистым.
     Пустая строка = фильтров нет.
+    v0.4.85: + выбранные группы (grp=...) — фильтр групп тоже живёт между страницами.
     """
     pairs: list[tuple[str, str]] = [("status", s) for s in statuses]
     if group:
         pairs.append(("group", group))
+    for g in group_filter or []:
+        pairs.append(("grp", g))
     if sort and sort != default_sort:
         pairs.append(("sort", sort))
     if sdir and sdir != default_dir:
@@ -134,21 +165,26 @@ def _group_key_of(post: dict[str, Any], group_by: str) -> tuple[Any, ...]:
     if group_by == "queue":
         return ("queue", post.get("queue_id"))
     if group_by == "source":
-        return ("source", (post.get("source_channel") or "").strip() or post.get("source_type"))
+        # v0.4.85: канонический ключ — тот же код, что в SQL-функции
+        # source_group_key (один сайт = одна группа, репорт «xcom · x.com vs xcom»)
+        return ("source", canonical_source_key(post.get("source_channel"), post.get("source_type")))
     if group_by == "type":
         return ("type", post.get("file_type"))
     return ("", None)
 
 
 def _group_label_of(post: dict[str, Any], group_by: str, queues_by_id: dict[int, Any]) -> str:
-    """Человекочитаемый заголовок секции группировки."""
+    """Человекочитаемый заголовок секции группировки.
+
+    v0.4.85: источник — каноническое имя («x.com», «gelbooru», «pikabu»,
+    «@канал»): раньше заголовок был «тип · канал» и один сайт давал
+    разные заголовки («xcom · x.com» / «xcom», «gelbooru.com · gelbooru.com»).
+    """
     if group_by == "queue":
         q = queues_by_id.get(post.get("queue_id")) if post.get("queue_id") else None
         return q["name"] if q else "Входящие (без очереди)"
     if group_by == "source":
-        st = post.get("source_type") or "—"
-        sc = (post.get("source_channel") or "").strip()
-        return f"{st} · {sc}" if sc else st
+        return canonical_source_key(post.get("source_channel"), post.get("source_type"))
     if group_by == "type":
         return post.get("file_type") or "—"
     return ""
@@ -178,18 +214,69 @@ def _sections_flat(
 def _sections_groups(
     groups: list[dict[str, Any]], group_by: str, queues_by_id: dict[int, Any]
 ) -> list[dict[str, Any]]:
-    """То же для «Входящих» — секции из ГРУПП (альбомов), ключ — по первому посту."""
+    """То же для «Входящих» — секции из ГРУПП (альбомов), ключ — по первому посту.
+
+    v0.4.85: порядок «Входящих» задаётся SQL по ЯКОРЯМ (свежесть), а не по
+    ключу группы — при нарезке «по смене ключа» один источник давал НЕСМЕЖНЫЕ
+    секции-дубли («они даже не группируются вместе»). Теперь группы сначала
+    раскладываются по ключам (внутри секции — прежний порядок якорей),
+    секции выводятся отсортированными по ключу — как на остальных страницах.
+    """
     if not group_by:
         return [{"label": "", "groups": groups}]
-    sections: list[dict[str, Any]] = []
-    cur_key: tuple[Any, ...] | None = None
+    buckets: dict[tuple[Any, ...], dict[str, Any]] = {}
     for g in groups:
         key = _group_key_of(g["first"], group_by)
-        if key != cur_key:
-            cur_key = key
-            sections.append({"label": _group_label_of(g["first"], group_by, queues_by_id), "groups": []})
-        sections[-1]["groups"].append(g)
-    return sections
+        if key not in buckets:
+            buckets[key] = {
+                "label": _group_label_of(g["first"], group_by, queues_by_id),
+                "groups": [],
+            }
+        buckets[key]["groups"].append(g)
+    return [buckets[k] for k in sorted(buckets, key=lambda k: tuple(str(x) for x in k))]
+
+
+async def _group_filter_items(
+    group_by: str,
+    current: list[str],
+    queues_by_id: dict[int, Any],
+    *,
+    queue_id: int | None = None,
+    inbox_only: bool = False,
+    sent_default: bool = False,
+    statuses: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Пункты фильтра групп (v0.4.85): [{value, label, count, checked}].
+
+    Репорт: «нужно внедрить выпадающий список/окно с фильтром при группировке,
+    к примеру группировка по источнику, но выбрать только конкретные
+    источники (каналы)». Показываем все группы области страницы с счётчиками;
+    отмеченные — показываются. Сортировка: по убыванию счётчика (самые частые
+    сверху), queue-группы — по имени.
+    """
+    counts = await posts_repo.list_group_counts(
+        group_by, queue_id=queue_id, inbox_only=inbox_only,
+        statuses=statuses, sent_default=sent_default,
+    )
+    items: list[dict[str, Any]] = []
+    for key, count in counts:
+        if group_by == "queue":
+            if key == "none":
+                label = "Входящие (без очереди)"
+            else:
+                try:
+                    q = queues_by_id.get(int(key))
+                    label = q["name"] if q else f"Очередь #{key}"
+                except ValueError:
+                    label = f"Очередь #{key}"
+        else:
+            label = key
+        items.append({"value": key, "label": label, "count": count, "checked": key in current})
+    if group_by == "queue":
+        items.sort(key=lambda it: it["label"].lower())
+    else:
+        items.sort(key=lambda it: (-it["count"], it["label"].lower()))
+    return items
 
 
 def _redirect_back(request: Request) -> RedirectResponse:
@@ -330,6 +417,7 @@ async def page_queue_detail(
     group: str | None = Query(default=None),
     sort: str | None = Query(default=None),
     sort_dir: str = Query(default="desc", alias="dir"),
+    grp: list[str] | None = Query(default=None),
     _user: str = Depends(verify_web_user),
 ) -> Any:
     """Детали одной очереди + её посты с пагинацией (v0.4.83) + фильтры v0.4.84.
@@ -338,6 +426,8 @@ async def page_queue_detail(
     очереди был недоступен. Теперь по 50 на страницу + пагинатор.
     v0.4.84: чекбоксы статусов (несколько сразу), группировка по источнику/
     типу, сортировка «когда добавлен/отправлен» в обе стороны.
+    v0.4.85: фильтр групп (grp=...) — при активной группировке можно выбрать
+    только конкретные источники/типы.
     """
     q = await queues_repo.get_queue(queue_id)
     if q is None:
@@ -346,15 +436,19 @@ async def page_queue_detail(
     group = group if group in dict(GROUP_OPTIONS_NO_QUEUE) else ""
     sort = sort if sort in dict(SORT_OPTIONS_BOTH) else "created"
     sdir = sort_dir if sort_dir in ("asc", "desc") else "desc"
+    group_filter = _clean_group_filter(group, grp) if group else []
 
     PAGE_SIZE = 50
-    total = await posts_repo.count_queue_posts(queue_id, statuses=statuses)
+    total = await posts_repo.count_queue_posts(
+        queue_id, statuses=statuses, group_by=group or None, group_filter=group_filter or None
+    )
     pages = max(1, math.ceil(total / PAGE_SIZE))
     page = max(1, min(page, pages))
     posts = await posts_repo.list_queue_posts(
         queue_id,
         statuses=statuses,
         group_by=group or None,
+        group_filter=group_filter or None,
         sort_by=sort,
         sort_dir=sdir,
         limit=PAGE_SIZE,
@@ -364,11 +458,20 @@ async def page_queue_detail(
     # v0.4.83: флаг «можно перекачать» для кнопки ⟳ (нет файла + HTTP-ссылка)
     for p in posts:
         p["retryable"] = _is_retryable(p)
+        # v0.4.85: флаг «можно повторить отправку» — failed-пост с медиа
+        p["send_retryable"] = _is_send_retryable(p)
     # v0.4.79: hover-превью постов — как во Входящих/Архиве/Постах
     # (data-preview → панель с миниатюрой при наведении на # / Тип / Источник).
     for p in posts:
         p["preview"] = _preview_entry(p)
     sections = _sections_flat(posts, group, {})
+    group_filter_items = (
+        await _group_filter_items(
+            group, group_filter, {}, queue_id=queue_id, statuses=statuses or None
+        )
+        if group
+        else []
+    )
     pending = await queues_repo.count_pending(queue_id)
     channels = await channels_repo.list_channels(active_only=False)
     ctx = {
@@ -381,10 +484,13 @@ async def page_queue_detail(
         "current_statuses": statuses,
         "group_options": GROUP_OPTIONS_NO_QUEUE,
         "current_group": group,
+        "group_filter_items": group_filter_items,
         "sort_options": SORT_OPTIONS_BOTH,
         "current_sort": sort,
         "current_dir": sdir,
-        "filters_qs": _filters_qs(statuses, group, sort, sdir, "created", "desc"),
+        "filters_qs": _filters_qs(
+            statuses, group, sort, sdir, "created", "desc", group_filter
+        ),
         "pending_count": pending,
         "channels": channels,
         "total": total,
@@ -435,6 +541,25 @@ def _is_retryable(post: dict[str, Any]) -> bool:
         not post.get("file_path")
         and bool((post.get("source_url") or "").strip().startswith("http"))
     )
+
+
+def _is_send_retryable(post: dict[str, Any]) -> bool:
+    """Пост можно повторно ОТПРАВИТЬ (v0.4.85).
+
+    Репорт: «во вкладке Посты не у всех постов с ошибкой есть кнопка повтора
+    (в основном у старых постов с ошибкой "Telegram server says - Bad Request:
+    file of size"), почему? Ссылки живые». Эти посты падали при ОТПРАВКЕ
+    (файл уже скачан на диск) — перекачивать нечего, кнопки ⟳ не было по
+    условию _is_retryable. Кнопка «повторить отправку» идёт в существующий
+    POST /web/posts/{id}/send_now (send_post_now умеет failed-посты).
+    Пригоден пост: failed + есть что отправить (файл на диске ИЛИ tg_file_id)
+    + назначен в очередь (send_post_now отклоняет Входящие).
+    """
+    if post.get("status") != "failed":
+        return False
+    if not (post.get("file_path") or post.get("tg_file_id")):
+        return False
+    return bool(post.get("queue_id"))
 
 
 def _duplicate_ref_url(ref: dict[str, Any]) -> str:
@@ -515,6 +640,7 @@ async def page_inbox(
     group: str | None = Query(default=None),
     sort: str | None = Query(default=None),
     sort_dir: str = Query(default="desc", alias="dir"),
+    grp: list[str] | None = Query(default=None),
     _user: str = Depends(verify_web_user),
 ) -> Any:
     """Входящие посты (queue_id IS NULL) с пагинацией (v0.4.83) + фильтры v0.4.84.
@@ -528,15 +654,19 @@ async def page_inbox(
     v0.4.84: чекбоксы статусов (без «sent» — отправленных во Входящих нет),
     группировка по источнику/типу, направление сортировки (сверху свежие
     или старые). «По очереди» группировать нечего — все без очереди.
+    v0.4.85: фильтр групп (grp=...) при активной группировке.
     """
     statuses = [s for s in _clean_statuses(status) if s != "sent"]
     group = group if group in dict(GROUP_OPTIONS_NO_QUEUE) else ""
     sort = "created"
     sdir = sort_dir if sort_dir in ("asc", "desc") else "desc"
+    group_filter = _clean_group_filter(group, grp) if group else []
 
     PAGE_SIZE = 50
     groups, total = await posts_repo.list_inbox_grouped(
         statuses=statuses or None,
+        group_by=group or None,
+        group_filter=group_filter or None,
         sort_dir=sdir,
         limit=PAGE_SIZE,
         offset=(max(1, page) - 1) * PAGE_SIZE,
@@ -547,6 +677,8 @@ async def page_inbox(
         # страница клампилась (например, ?page=99) — перечитываем данные
         groups, _ = await posts_repo.list_inbox_grouped(
             statuses=statuses or None,
+            group_by=group or None,
+            group_filter=group_filter or None,
             sort_dir=sdir,
             limit=PAGE_SIZE,
             offset=(clamped - 1) * PAGE_SIZE,
@@ -569,6 +701,13 @@ async def page_inbox(
                 break
         g["previews"] = previews
     sections = _sections_groups(groups, group, queues_by_id)
+    group_filter_items = (
+        await _group_filter_items(
+            group, group_filter, queues_by_id, inbox_only=True, statuses=statuses or None
+        )
+        if group
+        else []
+    )
     ctx = {
         "request": request,
         "active_page": "inbox",
@@ -579,10 +718,13 @@ async def page_inbox(
         "current_statuses": statuses,
         "group_options": GROUP_OPTIONS_NO_QUEUE,
         "current_group": group,
+        "group_filter_items": group_filter_items,
         "sort_options": SORT_OPTIONS_CREATED,
         "current_sort": sort,
         "current_dir": sdir,
-        "filters_qs": _filters_qs(statuses, group, sort, sdir, "created", "desc"),
+        "filters_qs": _filters_qs(
+            statuses, group, sort, sdir, "created", "desc", group_filter
+        ),
         "total": total,
         "page": page,
         "pages": pages,
@@ -600,6 +742,7 @@ async def page_sent(
     group: str | None = Query(default=None),
     sort: str | None = Query(default=None),
     sort_dir: str = Query(default="desc", alias="dir"),
+    grp: list[str] | None = Query(default=None),
     _user: str = Depends(verify_web_user),
 ) -> Any:
     """Архив отправленных постов с пагинацией + фильтры v0.4.84.
@@ -609,6 +752,7 @@ async def page_sent(
     (дубликаты/ошибки/…) — «что опубликовано и что отброшено» на одной
     странице; группировка по очереди/источнику/типу, сортировка по дате
     отправки/добавления. Пустой выбор статусов = стандартный Архив.
+    v0.4.85: фильтр групп (grp=...) при активной группировке.
 
     При удалении очереди sent посты удаляются (remove_queue), а не засоряют Inbox.
     """
@@ -616,15 +760,19 @@ async def page_sent(
     group = group if group in dict(GROUP_OPTIONS_FULL) else ""
     sort = sort if sort in dict(SORT_OPTIONS_BOTH) else "sent"
     sdir = sort_dir if sort_dir in ("asc", "desc") else "desc"
+    group_filter = _clean_group_filter(group, grp) if group else []
 
     PAGE_SIZE = 50
-    total = await posts_repo.count_sent(statuses=statuses)
+    total = await posts_repo.count_sent(
+        statuses=statuses, group_by=group or None, group_filter=group_filter or None
+    )
     pages = max(1, math.ceil(total / PAGE_SIZE))
     page = max(1, min(page, pages))
 
     sent_posts = await posts_repo.list_sent(
         statuses=statuses,
         group_by=group or None,
+        group_filter=group_filter or None,
         sort_by=sort,
         sort_dir=sdir,
         limit=PAGE_SIZE,
@@ -636,6 +784,14 @@ async def page_sent(
         p["queue_obj"] = queues_by_id.get(p["queue_id"]) if p["queue_id"] else None
         p["preview"] = _preview_entry(p)
     sections = _sections_flat(sent_posts, group, queues_by_id)
+    group_filter_items = (
+        await _group_filter_items(
+            group, group_filter, queues_by_id,
+            sent_default=True, statuses=statuses,
+        )
+        if group
+        else []
+    )
     ctx = {
         "request": request,
         "active_page": "sent",
@@ -645,10 +801,13 @@ async def page_sent(
         "current_statuses": statuses,
         "group_options": GROUP_OPTIONS_FULL,
         "current_group": group,
+        "group_filter_items": group_filter_items,
         "sort_options": SORT_OPTIONS_BOTH,
         "current_sort": sort,
         "current_dir": sdir,
-        "filters_qs": _filters_qs(statuses, group, sort, sdir, "sent", "desc"),
+        "filters_qs": _filters_qs(
+            statuses, group, sort, sdir, "sent", "desc", group_filter
+        ),
         "total": total,
         "page": page,
         "pages": pages,
@@ -665,6 +824,7 @@ async def page_posts(
     sort: str | None = Query(default=None),
     sort_dir: str = Query(default="desc", alias="dir"),
     page: int = 1,
+    grp: list[str] | None = Query(default=None),
     _user: str = Depends(verify_web_user),
 ) -> Any:
     """Все посты с фильтром-чекбоксами по статусам + пагинацией (v0.4.84).
@@ -675,14 +835,19 @@ async def page_posts(
     группировка по очереди/источнику/типу (секции с заголовками), сортировка
     «когда добавлен/отправлен» в обе стороны (неотправленные — в конце).
     Старые ссылки ?status=new продолжают работать (одиночное значение).
+    v0.4.85: фильтр групп (grp=...) при активной группировке + кнопка
+    «повторить отправку» для failed-постов с медиа (send_retryable).
     """
     statuses = _clean_statuses(status)
     group = group if group in dict(GROUP_OPTIONS_FULL) else ""
     sort = sort if sort in dict(SORT_OPTIONS_BOTH) else "created"
     sdir = sort_dir if sort_dir in ("asc", "desc") else "desc"
+    group_filter = _clean_group_filter(group, grp) if group else []
 
     PAGE_SIZE = 50
-    total = await posts_repo.count_all(statuses=statuses)
+    total = await posts_repo.count_all(
+        statuses=statuses, group_by=group or None, group_filter=group_filter or None
+    )
     pages = max(1, math.ceil(total / PAGE_SIZE))
     page = max(1, min(page, pages))
 
@@ -692,6 +857,7 @@ async def page_posts(
     posts = await posts_repo.list_all(
         statuses=statuses,
         group_by=group or None,
+        group_filter=group_filter or None,
         sort_by=sort,
         sort_dir=sdir,
         limit=PAGE_SIZE,
@@ -703,7 +869,16 @@ async def page_posts(
         p["queue_obj"] = queues_by_id.get(p["queue_id"]) if p["queue_id"] else None
         p["preview"] = _preview_entry(p)
         p["retryable"] = _is_retryable(p)  # v0.4.83: кнопка ⟳ перекачки
+        # v0.4.85: кнопка «повторить отправку» (ошибки ОТПРАВКИ — файл на диске)
+        p["send_retryable"] = _is_send_retryable(p)
     sections = _sections_flat(posts, group, queues_by_id)
+    group_filter_items = (
+        await _group_filter_items(
+            group, group_filter, queues_by_id, statuses=statuses or None
+        )
+        if group
+        else []
+    )
 
     ctx = {
         "request": request,
@@ -714,10 +889,13 @@ async def page_posts(
         "current_statuses": statuses,
         "group_options": GROUP_OPTIONS_FULL,
         "current_group": group,
+        "group_filter_items": group_filter_items,
         "sort_options": SORT_OPTIONS_BOTH,
         "current_sort": sort,
         "current_dir": sdir,
-        "filters_qs": _filters_qs(statuses, group, sort, sdir, "created", "desc"),
+        "filters_qs": _filters_qs(
+            statuses, group, sort, sdir, "created", "desc", group_filter
+        ),
         "total": total,
         "page": page,
         "pages": pages,
@@ -2877,6 +3055,18 @@ async def page_settings(request: Request, _user: str = Depends(verify_web_user))
     from app.repositories import app_settings as app_settings_repo
     from app.services import runtime_settings as rt
 
+    # v0.4.85: версия yt-dlp (видео из X) — индикатор «почему не качает»:
+    # X часто меняет API, старые версии перестают извлекать некоторые видео.
+    ytdlp_version = "не установлен"
+    try:
+        import yt_dlp
+
+        ytdlp_version = str(getattr(getattr(yt_dlp, "version", None), "__version__", "") or "")
+        if not ytdlp_version:
+            ytdlp_version = getattr(yt_dlp, "version__", "") or "?"
+    except Exception:  # noqa: BLE001 — версия не критична для страницы
+        pass
+
     ctx = {
         "request": request,
         "active_page": "settings",
@@ -2898,6 +3088,7 @@ async def page_settings(request: Request, _user: str = Depends(verify_web_user))
         "s_ask_video_dm": await rt.ask_video_processing_dm(),
         "s_auto_delete_files": await rt.auto_delete_sent_files(),
         "s_restart_hours": await app_settings_repo.get("restart_interval_hours", "0"),
+        "ytdlp_version": ytdlp_version,
         # .env-дефолты — подсказки «что было изначально»
         "env_download_timeout": env_settings.worker_download_timeout_seconds,
         "env_download_attempts": env_settings.worker_max_attempts,
@@ -2973,6 +3164,69 @@ async def web_settings_save(
         url="/settings?msg=" + _qs("Настройки сохранены — применяются сразу, без перезапуска"),
         status_code=303,
     )
+
+
+# v0.4.85: обновление yt-dlp в работающем контейнере. X часто меняет API —
+# старый yt-dlp перестаёт извлекать некоторые видео («перестал отправлять
+# НЕКОТОРЫЕ видео, yt-dlp не смог извлечь медиа из твита»). Кнопка на
+# /settings запускает pip install --upgrade yt-dlp; yt_dlp импортируется
+# лениво (внутри функций парсера) — следующее скачивание пойдёт новой
+# версией БЕЗ перезапуска бота. Контейнер работает от root (v0.4.73) —
+# pip имеет право писать в site-packages.
+_YTDLP_UPDATE_LOCK = asyncio.Lock()
+
+
+def _ytdlp_current_version() -> str:
+    try:
+        import yt_dlp
+
+        return str(getattr(yt_dlp.version, "__version__", "") or "?")
+    except Exception:  # noqa: BLE001
+        return "не установлен"
+
+
+@router.post("/web/settings/update-ytdlp")
+async def web_settings_update_ytdlp(
+    request: Request, _user: str = Depends(verify_web_user)
+) -> RedirectResponse:
+    """Обновляет yt-dlp до последней версии с PyPI (кнопка на /settings)."""
+    import sys
+
+    before = _ytdlp_current_version()
+    if _YTDLP_UPDATE_LOCK.locked():
+        return RedirectResponse(
+            url="/settings?msg=" + _qs("yt-dlp уже обновляется — дождитесь окончания"),
+            status_code=303,
+        )
+    async with _YTDLP_UPDATE_LOCK:
+        log.info("web: обновление yt-dlp запрошено (user=%s), было: %s", _user, before)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=300)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
+                return RedirectResponse(
+                    url="/settings?msg=" + _qs("Обновление yt-dlp не уложилось в 5 минут — прервано"),
+                    status_code=303,
+                )
+            tail = (out or b"").decode("utf-8", "replace").strip().splitlines()[-3:]
+            after = _ytdlp_current_version()
+            if proc.returncode == 0:
+                log.info("web: yt-dlp обновлён %s → %s (user=%s)", before, after, _user)
+                msg = f"yt-dlp обновлён: {before} → {after}. Новая версия применится к следующему скачиванию (без перезапуска)."
+            else:
+                log.warning("web: обновление yt-dlp упало (code=%s): %s", proc.returncode, tail)
+                msg = f"Обновление yt-dlp не удалось (код {proc.returncode}). Последние строки pip: {' | '.join(tail)}"
+        except Exception as e:  # noqa: BLE001
+            log.error("web: обновление yt-dlp упало: %s", e, exc_info=True)
+            msg = f"Обновление yt-dlp не удалось: {e}"
+    return RedirectResponse(url="/settings?msg=" + _qs(msg), status_code=303)
 
 
 # ---------------------------------------------------------------------------

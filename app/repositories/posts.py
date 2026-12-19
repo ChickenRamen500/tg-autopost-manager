@@ -47,13 +47,61 @@ _ALLOWED_STATUSES = (
 )
 
 # SQL-выражения группировки — БЕЛЫЙ СПИСОК (значения приходят из query-string).
-# «Источник»: для телеграм-каналов это конкретный канал (@username), для
-# остальных — тип источника (gelbooru/xcom/extension/...).
+# «Источник» (v0.4.85): custom function source_group_key (зарегистрирована в
+# db.database.init_db) — канонический ключ (app/utils/source_groups.py):
+# «x.com»/«xcom»/«twitter.com» → «x.com», «gelbooru.com»/«gelbooru» → «gelbooru»,
+# «pikabu.ru»/«pikabu» → «pikabu»; телеграм-каналы — по @username. Раньше ключ был
+# COALESCE(source_channel, source_type) и один сайт рвался на несколько групп
+# («xcom · x.com» vs «xcom» — mode A пишет сырой домен в source_channel).
 _GROUP_EXPRS: dict[str, str] = {
     "queue": "queue_id",
-    "source": "COALESCE(NULLIF(source_channel, ''), source_type)",
+    "source": "source_group_key(source_channel, source_type)",
     "type": "file_type",
 }
+
+
+def _group_filter_clause(
+    group_by: str | None, group_filter: list[str] | None
+) -> tuple[str, list[Any]]:
+    """WHERE-условие по выбранным группам (v0.4.85): (sql_fragment, params).
+
+    Репорт: «нужно внедрить выпадающий список с фильтром при группировке —
+    группировка по источнику, но выбрать только конкретные источники».
+    Значения — канонические ключи групп (для queue — str(queue_id) или
+    'none' для Входящих). Пустой список → («», []) = без фильтра.
+    """
+    if not group_by or not group_filter:
+        return "", []
+    if group_by == "queue":
+        # «none» = Входящие (queue_id IS NULL), остальное — числовые id очередей
+        ids: list[int] = []
+        want_null = False
+        for v in group_filter:
+            if v == "none":
+                want_null = True
+            else:
+                try:
+                    ids.append(int(v))
+                except (TypeError, ValueError):
+                    continue  # мусор из URL отбрасываем
+        if not ids and not want_null:
+            return "", []
+        conds = []
+        params: list[Any] = []
+        if ids:
+            conds.append(f"queue_id IN ({','.join('?' * len(ids))})")
+            params.extend(ids)
+        if want_null:
+            conds.append("queue_id IS NULL")
+        return f"({' OR '.join(conds)})", params
+    expr = _GROUP_EXPRS.get(group_by)
+    if not expr:
+        return "", []
+    values = [v for v in group_filter if v]
+    if not values:
+        return "", []
+    return f"{expr} IN ({','.join('?' * len(values))})", values
+
 
 # Колонки сортировки: «когда добавлен» / «когда отправлен».
 _SORT_COLS: dict[str, str] = {"created": "created_at", "sent": "sent_at"}
@@ -518,6 +566,7 @@ async def list_queue_posts(
     *,
     statuses: list[str] | None = None,
     group_by: str | None = None,
+    group_filter: list[str] | None = None,
     sort_by: str | None = None,
     sort_dir: str | None = None,
 ) -> list[dict[str, Any]]:
@@ -527,15 +576,26 @@ async def list_queue_posts(
     недоступен в UI. Теперь LIMIT/OFFSET + count_queue_posts для пагинатора.
     v0.4.84: statuses — несколько статусов сразу (чекбоксы); group_by
     (source/type) и sort_by/sort_dir (created/sent × asc/desc).
+    v0.4.85: group_filter — показывать только выбранные группы (ключи
+    source_group_key/file_type).
     Совместимо со старым одиночным status= (queue_time, бот).
     """
     db = get_db()
     clause, params = _statuses_clause(statuses or ([status] if status else []))
-    where = f"queue_id = ?{' AND ' + clause if clause else ''}"
+    gclause, gparams = _group_filter_clause(group_by, group_filter)
+    conds = ["queue_id = ?"]
+    all_params: list[Any] = [queue_id]
+    if clause:
+        conds.append(clause)
+        all_params.extend(params)
+    if gclause:
+        conds.append(gclause)
+        all_params.extend(gparams)
+    where = " AND ".join(conds)
     order = _order_clause(group_by, sort_by, sort_dir, default_sort="created")
     cur = await db.execute(
         f"SELECT * FROM posts WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
-        (queue_id, *params, limit, offset),
+        (*all_params, limit, offset),
     )
     rows = await cur.fetchall()
     await cur.close()
@@ -543,13 +603,30 @@ async def list_queue_posts(
 
 
 async def count_queue_posts(
-    queue_id: int, status: str | None = None, *, statuses: list[str] | None = None
+    queue_id: int,
+    status: str | None = None,
+    *,
+    statuses: list[str] | None = None,
+    group_by: str | None = None,
+    group_filter: list[str] | None = None,
 ) -> int:
-    """Количество постов очереди (для пагинации страницы очереди, v0.4.83)."""
+    """Количество постов очереди (для пагинации страницы очереди, v0.4.83).
+
+    v0.4.85: group_by+group_filter — тот же фильтр групп, что в list_queue_posts
+    (пагинатор должен считать одни и те же посты).
+    """
     db = get_db()
     clause, params = _statuses_clause(statuses or ([status] if status else []))
-    where = f"queue_id = ?{' AND ' + clause if clause else ''}"
-    cur = await db.execute(f"SELECT COUNT(*) FROM posts WHERE {where}", (queue_id, *params))
+    gclause, gparams = _group_filter_clause(group_by, group_filter)
+    conds = ["queue_id = ?"]
+    all_params: list[Any] = [queue_id]
+    if clause:
+        conds.append(clause)
+        all_params.extend(params)
+    if gclause:
+        conds.append(gclause)
+        all_params.extend(gparams)
+    cur = await db.execute(f"SELECT COUNT(*) FROM posts WHERE {' AND '.join(conds)}", all_params)
     row = await cur.fetchone()
     await cur.close()
     return int(row[0]) if row else 0
@@ -579,6 +656,8 @@ async def list_inbox_grouped(
     offset: int = 0,
     *,
     statuses: list[str] | None = None,
+    group_by: str | None = None,
+    group_filter: list[str] | None = None,
     sort_dir: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """«Входящие» с группировкой по media_group_id + пагинация по ГРУППАМ (v0.4.83).
@@ -594,6 +673,8 @@ async def list_inbox_grouped(
     v0.4.84: statuses — показывать только группы с этими статусами (чекбоксы;
     фильтр применяется и к якорям, и к постам групп), sort_dir — направление
     (desc = свежие сначала, как раньше; asc = старые сначала).
+    v0.4.85: group_by+group_filter — фильтр групп (как на «Постах»: выбранные
+    источники/типы; ключ группы — по ПЕРВОМУ посту альбома, как в секциях).
 
     Раньше (до v0.4.83): limit=200 без offset — при большом числе входящих
     хвост списка был недоступен в UI.
@@ -602,21 +683,24 @@ async def list_inbox_grouped(
     direction = "ASC" if (sort_dir or "").lower() == "asc" else "DESC"
     clause, params = _statuses_clause(statuses)
     status_cond = f" AND {clause}" if clause else ""
+    gclause, gparams = _group_filter_clause(group_by, group_filter)
+    group_cond = f" AND {gclause}" if gclause else ""
+    base_cond = f"queue_id IS NULL AND status != 'sent'{status_cond}{group_cond}"
     # 1. Якоря групп (по одному на группу), с пагинацией и направлением
     cur = await db.execute(
         f"SELECT COALESCE(media_group_id, 's:' || id) AS gkey, MIN(id) AS anchor_id "
-        f"FROM posts WHERE queue_id IS NULL AND status != 'sent'{status_cond} "
+        f"FROM posts WHERE {base_cond} "
         f"GROUP BY gkey ORDER BY anchor_id {direction} LIMIT ? OFFSET ?",
-        (*params, limit, offset),
+        (*params, *gparams, limit, offset),
     )
     anchor_rows = await cur.fetchall()
     await cur.close()
     total_cur = await db.execute(
         "SELECT COUNT(*) FROM ("
         "  SELECT COALESCE(media_group_id, 's:' || id) AS gkey "
-        f"  FROM posts WHERE queue_id IS NULL AND status != 'sent'{status_cond} GROUP BY gkey"
+        f"  FROM posts WHERE {base_cond} GROUP BY gkey"
         ")",
-        params,
+        (*params, *gparams),
     )
     total_row = await total_cur.fetchone()
     await total_cur.close()
@@ -638,9 +722,9 @@ async def list_inbox_grouped(
     # Внутри альбома порядок хронологический (id ASC) — порядок СТРАНИЦ задаётся
     # якорями, порядок картинок внутри альбома меняться не должен.
     cur = await db.execute(
-        f"SELECT * FROM posts WHERE queue_id IS NULL AND status != 'sent'{status_cond} "
+        f"SELECT * FROM posts WHERE {base_cond} "
         f"AND ({' OR '.join(conds)}) ORDER BY created_at DESC, id ASC",
-        (*params, *posts_params),
+        (*params, *gparams, *posts_params),
     )
     rows = await cur.fetchall()
     await cur.close()
@@ -702,6 +786,7 @@ async def list_sent(
     *,
     statuses: list[str] | None = None,
     group_by: str | None = None,
+    group_filter: list[str] | None = None,
     sort_by: str | None = None,
     sort_dir: str | None = None,
 ) -> list[dict[str, Any]]:
@@ -714,6 +799,7 @@ async def list_sent(
     v0.4.84: statuses — чекбоксы статусов. Пусто → только sent (стандартный
     Архив); иначе status IN (...) — например, sent+duplicate («что опубликовано
     и что отброшено»). group_by/sort_by/sort_dir — как в list_all.
+    v0.4.85: group_filter — показывать только выбранные группы.
     """
     db = get_db()
     clause, params = _statuses_clause(statuses)
@@ -722,6 +808,10 @@ async def list_sent(
     if queue_id is not None:
         conds.append("queue_id = ?")
         params = [*params, queue_id]
+    gclause, gparams = _group_filter_clause(group_by, group_filter)
+    if gclause:
+        conds.append(gclause)
+        params = [*params, *gparams]
     order = _order_clause(group_by, sort_by, sort_dir, default_sort="sent")
     cur = await db.execute(
         f"SELECT * FROM posts WHERE {' AND '.join(conds)} ORDER BY {order} LIMIT ? OFFSET ?",
@@ -733,11 +823,16 @@ async def list_sent(
 
 
 async def count_sent(
-    queue_id: int | None = None, *, statuses: list[str] | None = None
+    queue_id: int | None = None,
+    *,
+    statuses: list[str] | None = None,
+    group_by: str | None = None,
+    group_filter: list[str] | None = None,
 ) -> int:
     """Количество sent постов (для пагинации страницы «Архив»).
 
     v0.4.84: statuses — те же чекбоксы (пусто = только sent).
+    v0.4.85: group_by+group_filter — фильтр групп (пагинатор = список).
     """
     db = get_db()
     clause, params = _statuses_clause(statuses)
@@ -746,6 +841,10 @@ async def count_sent(
     if queue_id is not None:
         conds.append("queue_id = ?")
         params = [*params, queue_id]
+    gclause, gparams = _group_filter_clause(group_by, group_filter)
+    if gclause:
+        conds.append(gclause)
+        params = [*params, *gparams]
     cur = await db.execute(f"SELECT COUNT(*) FROM posts WHERE {' AND '.join(conds)}", params)
     row = await cur.fetchone()
     await cur.close()
@@ -759,6 +858,7 @@ async def list_all(
     *,
     statuses: list[str] | None = None,
     group_by: str | None = None,
+    group_filter: list[str] | None = None,
     sort_by: str | None = None,
     sort_dir: str | None = None,
 ) -> list[dict[str, Any]]:
@@ -771,10 +871,17 @@ async def list_all(
     (queue/source/type) — группировка, секции нарезает роутер; sort_by
     (created/sent) + sort_dir (asc/desc) — сортировка, при sent не-отправленные
     (sent_at IS NULL) всегда в конце.
+    v0.4.85: group_filter — только выбранные группы (ключи source_group_key /
+    file_type / id очередей).
     """
     db = get_db()
     clause, params = _statuses_clause(statuses or ([status] if status else []))
-    where = clause if clause else ""
+    conds = [c for c in (clause,) if c]
+    gclause, gparams = _group_filter_clause(group_by, group_filter)
+    if gclause:
+        conds.append(gclause)
+        params = [*params, *gparams]
+    where = " AND ".join(conds)
     sql = f"SELECT * FROM posts{' WHERE ' + where if where else ''}"
     order = _order_clause(group_by, sort_by, sort_dir, default_sort="created")
     cur = await db.execute(
@@ -787,16 +894,82 @@ async def list_all(
 
 
 async def count_all(
-    status: str | None = None, *, statuses: list[str] | None = None
+    status: str | None = None,
+    *,
+    statuses: list[str] | None = None,
+    group_by: str | None = None,
+    group_filter: list[str] | None = None,
 ) -> int:
     """Количество постов (опционально по статусам) — для пагинации «Постов»."""
     db = get_db()
     clause, params = _statuses_clause(statuses or ([status] if status else []))
-    sql = f"SELECT COUNT(*) FROM posts{' WHERE ' + clause if clause else ''}"
+    conds = [c for c in (clause,) if c]
+    gclause, gparams = _group_filter_clause(group_by, group_filter)
+    if gclause:
+        conds.append(gclause)
+        params = [*params, *gparams]
+    where = " AND ".join(conds)
+    sql = f"SELECT COUNT(*) FROM posts{' WHERE ' + where if where else ''}"
     cur = await db.execute(sql, params)
     row = await cur.fetchone()
     await cur.close()
     return int(row[0]) if row else 0
+
+
+async def list_group_counts(
+    group_by: str,
+    *,
+    queue_id: int | None = None,
+    inbox_only: bool = False,
+    statuses: list[str] | None = None,
+    sent_default: bool = False,
+) -> list[tuple[str, int]]:
+    """Список групп + количество постов — для фильтра групп (v0.4.85).
+
+    Возвращает [(ключ_группы, count)], отсортировано по ключу. Ключ:
+      - source — канонический ключ (source_group_key): «x.com», «gelbooru»…;
+      - type — file_type;
+      - queue — str(queue_id) или 'none' (Входящие).
+
+    Область — та же, что у страницы-владельца фильтра:
+      - «Посты»: все посты (без ограничений);
+      - «Архив»: sent_default=True (пустые statuses → только sent);
+      - «Входящие»: inbox_only=True (queue_id IS NULL, status != 'sent');
+      - страница очереди: queue_id=N.
+    statuses — активные чекбоксы статусов (считаем в тех же рамках).
+    """
+    expr = _GROUP_EXPRS.get(group_by)
+    if not expr:
+        return []
+    db = get_db()
+    clause, params = _statuses_clause(statuses)
+    conds: list[str] = []
+    if inbox_only:
+        conds.append("queue_id IS NULL")
+        conds.append("status != 'sent'")
+        if clause:
+            conds.append(clause)
+    elif sent_default:
+        conds.append(clause if clause else "status = 'sent'")
+    else:
+        if clause:
+            conds.append(clause)
+    if queue_id is not None:
+        conds.append("queue_id = ?")
+        params = [*params, queue_id]
+    where = " AND ".join(conds) if conds else ""
+    if group_by == "queue":
+        select_expr = "CASE WHEN queue_id IS NULL THEN 'none' ELSE CAST(queue_id AS TEXT) END"
+    else:
+        select_expr = expr
+    sql = (
+        f"SELECT {select_expr} AS gkey, COUNT(*) AS c FROM posts"
+        f"{' WHERE ' + where if where else ''} GROUP BY gkey ORDER BY gkey ASC"
+    )
+    cur = await db.execute(sql, params)
+    rows = await cur.fetchall()
+    await cur.close()
+    return [(str(r["gkey"]), int(r["c"])) for r in rows]
 
 
 async def update_status(post_id: int, status: str, error: str | None = None) -> bool:

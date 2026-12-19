@@ -356,3 +356,13 @@ body > .dropdown-menu {
 .tgq-filters .form-select {
     cursor: pointer;
 }
+
+/* --- v0.4.85: фильтр групп при группировке (сворачиваемый блок в панели) --- */
+.tgq-group-filter {
+    border-top: 1px solid rgba(108, 117, 125, 0.25);
+    padding-top: 0.4rem;
+}
+
+.tgq-group-filter summary::marker {
+    color: #6c757d;
+}

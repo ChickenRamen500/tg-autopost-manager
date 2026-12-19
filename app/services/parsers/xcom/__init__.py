@@ -3,10 +3,11 @@
 Требует cookies (Netscape format) для доступа к X.com.
 """
 from app.services.parsers.xcom.client import (
+    XcomExtractError,
     XcomParser,
     close_xcom_parser,
     get_xcom_parser,
     parse_info_dict,
 )
 
-__all__ = ["XcomParser", "get_xcom_parser", "close_xcom_parser", "parse_info_dict"]
+__all__ = ["XcomParser", "XcomExtractError", "get_xcom_parser", "close_xcom_parser", "parse_info_dict"]

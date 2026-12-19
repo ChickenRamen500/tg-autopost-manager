@@ -10,7 +10,7 @@
 </div>
 
 {{ filter_panel("/sent", statuses_check, current_statuses, group_options, current_group,
-               sort_options, current_sort, current_dir,
+               sort_options, current_sort, current_dir, group_filter_items=group_filter_items,
                note='Архив по умолчанию показывает только отправленные посты (журнал публикаций: что и когда ушло в канал). Отметьте другие статусы, чтобы увидеть их здесь же — например, отправленные + дубликаты + ошибки «что опубликовано и что отброшено». Снятие всех галочек возвращает стандартный Архив.') }}
 
 <p class="text-muted small">

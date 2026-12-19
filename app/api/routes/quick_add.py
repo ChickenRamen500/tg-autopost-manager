@@ -186,6 +186,18 @@ async def quick_add(body: QuickAddRequest, request: Request) -> dict[str, Any]:
     source_type = _normalize_site(body.site, body.url)
     queue_id, queue_name = await _resolve_target_queue(source_type, body.url, body.tags, body.queue_id)
 
+    # v0.4.85: тип поста. Базовая догадка — по расширению URL; исключение —
+    # твит-permalink БЕЗ прямой медиа-ссылки (расширение шлёт mode A с
+    # media_url=null для blob-видео X: прямой ссылки на видео нет, качает
+    # воркер через yt-dlp). Раньше такой пост получал file_type='document'
+    # (у permalink нет расширения) и при ошибке/до скачивания висел
+    # «документом», хотя это видео (репорт: «пост пометился как документ,
+    # хотя это видео» + кривая группировка по типу). Фото с X всегда идут
+    # с прямыми ссылками pbs.twimg.com — случай не задет.
+    guessed_type = _guess_file_type(media_url)
+    if guessed_type == "document" and source_type == "xcom" and not (body.media_url or "").strip():
+        guessed_type = "video"
+
     # Дедупликация по source_id (ТЗ §2.4.2: точный уровень для внешних источников).
     # ВАЖНО: если задан media_group_id — пропускаем дедуп! В альбоме N медиа
     # из одного твита имеют одинаковый source_id (permalink твита). Без этого
@@ -211,7 +223,7 @@ async def quick_add(body: QuickAddRequest, request: Request) -> dict[str, Any]:
 
     post_id = await posts_repo.create_post(
         source_type=source_type,
-        file_type=_guess_file_type(media_url),
+        file_type=guessed_type,
         queue_id=queue_id,
         source_id=media_url,
         source_url=media_url,

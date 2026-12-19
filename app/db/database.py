@@ -41,6 +41,14 @@ async def init_db() -> aiosqlite.Connection:
     _db = await aiosqlite.connect(str(settings.db_path))
     _db.row_factory = aiosqlite.Row
 
+    # v0.4.85: канонический ключ источника как SQL-функция — группировка
+    # списков (ORDER BY source_group_key(...)) и Питон-секционирование
+    # считают ключ ОДНИМ кодом (app/utils/source_groups.py), иначе один сайт
+    # рвётся на несколько секций («xcom · x.com» vs «xcom» и т.п.).
+    from app.utils.source_groups import sqlite_source_group_key
+
+    await _db.create_function("source_group_key", 2, sqlite_source_group_key)
+
     # busy_timeout: ждать блокировки до 5 сек вместо мгновенного "database is locked"
     # (параллельный доступ CLI-скриптов к БД, которую держит uvicorn-процесс бота)
     await _db.execute("PRAGMA busy_timeout=5000")

@@ -59,6 +59,12 @@ _PHOTO_FALLBACK_MARKERS = (
     "too big for a photo",
     "photo_invalid_dimensions",
     "can't use file of type document as photo",
+    # v0.4.85: сервер Telegram не смог обработать картинку (формат/данные:
+    # CMYK, 16-bit PNG, экзотика, битый EXIF). Раньше пост просто падал
+    # «Telegram server says - Bad Request: IMAGE_PROCESS_FAILED» после
+    # всех ретраев — теперь на диске-стратегии сначала ПЕРЕЖИМАЕМ (force,
+    # чистый baseline JPEG), не вышло — document-fallback.
+    "image_process_failed",
 )
 
 
@@ -170,23 +176,28 @@ async def _send_downloaded_photo_as_photo(
     send_path = file_path
     compressed_tmp: str | None = None
     try:
-        if os.path.getsize(file_path) > _TELEGRAM_PHOTO_MAX_BYTES:
-            try:
-                from app.services.media.transcode import compress_photo_for_telegram
+        # v0.4.85: пережимаем ВСЕГДА (force), а не только >10 МБ. Файл пришёл
+        # как «документ» из ЛС — формат произвольный (CMYK/16-bit/экзотика)
+        # и мог дать IMAGE_PROCESS_FAILED даже в лимите размера. Полное
+        # перекодирование в чистый JPEG снимает и размер, и форматные проблемы.
+        try:
+            from app.services.media.transcode import compress_photo_for_telegram
 
-                compressed = await compress_photo_for_telegram(file_path)
-            except Exception as e:  # noqa: BLE001
-                log.warning("Пост #%s: пережатие фото не удалось: %s", post_id, e)
-                compressed = None
-            if compressed:
-                send_path = compressed
-                compressed_tmp = compressed
-                log.info(
-                    "Пост #%s: фото-документ %d байт пережат → %d байт — отправляю как photo",
-                    post_id, os.path.getsize(file_path), os.path.getsize(send_path),
-                )
-            else:
-                # Пережать не удалось — файл >10 МБ как photo не примут
+            compressed = await compress_photo_for_telegram(file_path, force=True)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Пост #%s: пережатие фото не удалось: %s", post_id, e)
+            compressed = None
+        if compressed:
+            send_path = compressed
+            compressed_tmp = compressed
+            log.info(
+                "Пост #%s: фото-документ %d байт пережат → %d байт — отправляю как photo",
+                post_id, os.path.getsize(file_path), os.path.getsize(send_path),
+            )
+        else:
+            # Пережать не удалось: если >10 МБ — как photo не примут, сразу
+            # document; ≤10 МБ — пробуем как есть (вдруг формат нормальный)
+            if os.path.getsize(file_path) > _TELEGRAM_PHOTO_MAX_BYTES:
                 log.info("Пост #%s: пережать не удалось (>10 МБ) — отправлю как document", post_id)
                 return False
 
@@ -593,12 +604,41 @@ async def _send_one_post(post: dict[str, Any], channel: dict[str, Any], queue: d
                 result = await bot.send_document(chat_id=chat_id, document=doc, caption=caption)
         except Exception as e:
             # «too big for a photo» / PHOTO_INVALID_DIMENSIONS / «can't use
-            # file of type Document as Photo» (v0.4.82) → fallback на document
+            # file of type Document as Photo» (v0.4.82) / IMAGE_PROCESS_FAILED
+            # (v0.4.85) → сначала пробуем ПЕРЕЖАТЬ (force: чистый baseline
+            # JPEG ≤4096px — лечит и размер, и формат), затем document.
             if file_type == "photo" and _is_photo_fallback_error(e):
                 log.warning(
-                    "Пост #%s: %s — fallback на send_document",
+                    "Пост #%s: %s — пробую пережать и отправить фото заново",
                     post["id"], type(e).__name__,
                 )
+                reencoded: str | None = None
+                try:
+                    from app.services.media.transcode import compress_photo_for_telegram
+
+                    reencoded = await compress_photo_for_telegram(file_path, force=True)
+                except Exception as re_err:  # noqa: BLE001
+                    log.warning("Пост #%s: пережатие при fallback не удалось: %s", post["id"], re_err)
+                if reencoded:
+                    try:
+                        result = await bot.send_photo(
+                            chat_id=chat_id,
+                            photo=FSInputFile(reencoded, filename=os.path.basename(file_path)),
+                            caption=caption,
+                        )
+                        await _capture_sent_file_id(post["id"], result)
+                        log.info("Пост #%s отправлен как photo (пережато при fallback)", post["id"])
+                        return
+                    except Exception as e2:  # noqa: BLE001
+                        log.warning(
+                            "Пост #%s: send_photo после пережатия отклонён (%s) — fallback на document",
+                            post["id"], type(e2).__name__,
+                        )
+                    finally:
+                        try:
+                            os.remove(reencoded)
+                        except OSError:
+                            pass
                 doc2 = FSInputFile(file_path, filename=os.path.basename(file_path))
                 result = await bot.send_document(chat_id=chat_id, document=doc2, caption=caption)
                 await _capture_sent_file_id(post["id"], result)
