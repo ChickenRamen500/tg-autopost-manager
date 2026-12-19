@@ -46,11 +46,25 @@ _last_send: dict[int, float] = {}
 # Такие фото пережимаются в JPEG (ffmpeg) или уходят как document (fallback).
 _TELEGRAM_PHOTO_MAX_BYTES = 10 * 1024 * 1024
 
+# v0.4.82: ошибки Telegram, при которых фото уходит в fallback на document.
+# Помимо «too big» (>10 МБ) и PHOTO_INVALID_DIMENSIONS (<320px / пропорции),
+# сюда попадает «can't use file of type Document as Photo»: большую картинку
+# пользователь отправляет в ЛС ФАЙЛОМ (иначе клиент Telegram пережмёт), приём
+# классифицирует её как photo (mime image/*), но tg_file_id ссылается на
+# ДОКУМЕНТ. send_photo с таким file_id невозможен; пережать нельзя (файл не
+# скачивается при приёме — стратегия file_id ТЗ §2.1.1) — отправляем тем же
+# file_id как document (без перекодирования, качество не теряется).
+_PHOTO_FALLBACK_MARKERS = (
+    "too big for a photo",
+    "photo_invalid_dimensions",
+    "can't use file of type document as photo",
+)
 
-def _is_photo_too_big_error(e: Exception) -> bool:
-    """True если Telegram отклонил фото из-за размера (> 10 МБ)."""
-    s = str(e)
-    return "too big for a photo" in s or "PHOTO_INVALID_DIMENSIONS" in s
+
+def _is_photo_fallback_error(e: Exception) -> bool:
+    """True — Telegram отклонил фото, уходим в fallback на document."""
+    s = str(e).lower()
+    return any(marker in s for marker in _PHOTO_FALLBACK_MARKERS)
 
 
 # --- Классификация сетевых ошибок отправки (v0.4.67, фикс «пост уходит 3 раза») ---
@@ -326,10 +340,10 @@ async def _send_one_post(post: dict[str, Any], channel: dict[str, Any], queue: d
             log.info("Пост #%s отправлен по file_id (type=%s)", post["id"], file_type)
             return
         except Exception as e:
-            # PHOTO_INVALID_DIMENSIONS / too big for a photo: фото слишком
-            # маленькое (<320px), неправильное соотношение сторон или > 10 МБ.
+            # «too big for a photo» / PHOTO_INVALID_DIMENSIONS / «can't use
+            # file of type Document as Photo» (v0.4.82: фото-документ):
             # Fallback: отправить как document.
-            if file_type == "photo" and _is_photo_too_big_error(e):
+            if file_type == "photo" and _is_photo_fallback_error(e):
                 log.warning(
                     "Пост #%s: %s — fallback на send_document (file_id)",
                     post["id"], type(e).__name__,
@@ -428,8 +442,9 @@ async def _send_one_post(post: dict[str, Any], channel: dict[str, Any], queue: d
             else:
                 result = await bot.send_document(chat_id=chat_id, document=doc, caption=caption)
         except Exception as e:
-            # PHOTO_INVALID_DIMENSIONS / too big for a photo: fallback на document
-            if file_type == "photo" and _is_photo_too_big_error(e):
+            # «too big for a photo» / PHOTO_INVALID_DIMENSIONS / «can't use
+            # file of type Document as Photo» (v0.4.82) → fallback на document
+            if file_type == "photo" and _is_photo_fallback_error(e):
                 log.warning(
                     "Пост #%s: %s — fallback на send_document",
                     post["id"], type(e).__name__,
@@ -576,9 +591,10 @@ async def _send_album_group(posts: list[dict[str, Any]], channel: dict[str, Any]
             result = await bot.send_media_group(chat_id=chat_id, media=media)
         except Exception as e:
             # Страховка: даже после пережатия Telegram может отклонить альбом
-            # («too big for a photo» / PHOTO_INVALID_DIMENSIONS). Отправляем каждый
+            # («too big for a photo» / PHOTO_INVALID_DIMENSIONS / «can't use
+            # file of type Document as Photo» — v0.4.82). Отправляем каждый
             # пост отдельно — _send_one_post сам решает: photo / пережатое photo / document.
-            if _is_photo_too_big_error(e):
+            if _is_photo_fallback_error(e):
                 log.warning(
                     "Альбом (media_group_id=%s) отклонён целиком (%s) — отправляю посты по одному",
                     posts[0].get("media_group_id"), type(e).__name__,

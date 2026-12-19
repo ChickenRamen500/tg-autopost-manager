@@ -257,6 +257,23 @@ TYPE_TAGS = {
 }
 
 
+def _is_photo_fallback_error(err: Exception | str) -> bool:
+    """True — Telegram отклонил фото, нужен fallback на document.
+
+    Маркеры (v0.4.82, синхронно с scheduler._is_photo_fallback_error):
+      - «too big for a photo» — файл > 10 МБ;
+      - PHOTO_INVALID_DIMENSIONS — <320px / пропорции;
+      - «can't use file of type Document as Photo» — большая картинка из ЛС
+        отправлена ФАЙЛОМ: file_id ссылается на документ, send_photo невозможен.
+    """
+    s = (err if isinstance(err, str) else str(err)).lower()
+    return (
+        "too big for a photo" in s
+        or "photo_invalid_dimensions" in s
+        or "can't use file of type document as photo" in s
+    )
+
+
 # ---------------------------------------------------------------------------
 # Debounce-архивация альбомов (fix: альбом архивировался N раз)
 #
@@ -521,12 +538,12 @@ async def archive_post(post: dict[str, Any], target_channel_id: int, all_types: 
                     op_name="send_photo", post_id=post_id,
                 )
             except Exception as photo_err:  # noqa: BLE001
-                # PHOTO_INVALID_DIMENSIONS или file too big (>10MB) — fallback на document.
+                # «too big» / PHOTO_INVALID_DIMENSIONS / «can't use file of type
+                # Document as Photo» (v0.4.82) — fallback на document.
                 # H1: теперь это живой код (_throttled_archive_send пробрасывает исключение,
                 # раньше проглатывал → fallback никогда не срабатывал).
-                err_str = str(photo_err)
-                if "too big for a photo" in err_str or "PHOTO_INVALID_DIMENSIONS" in err_str:
-                    log.warning("Пост #%s: фото слишком большое/маленькое — fallback на send_document", post_id)
+                if _is_photo_fallback_error(photo_err):
+                    log.warning("Пост #%s: фото отклонено (photo-метод) — fallback на send_document", post_id)
                     await _throttled_archive_send(
                         lambda: bot.send_document(chat_id=archive_channel, document=media_obj, caption=full_caption),
                         op_name="send_document", post_id=post_id,
@@ -627,10 +644,27 @@ async def archive_album(posts: list[dict[str, Any]], target_channel_id: int) -> 
         # post_id первого поста альбома — для логов
         first_post_id = posts[0].get("id") if posts else None
 
-        result = await _throttled_archive_send(
-            lambda: bot.send_media_group(chat_id=archive_channel, media=media),
-            op_name="send_media_group", post_id=first_post_id,
-        )
+        try:
+            result = await _throttled_archive_send(
+                lambda: bot.send_media_group(chat_id=archive_channel, media=media),
+                op_name="send_media_group", post_id=first_post_id,
+            )
+        except Exception as group_err:  # noqa: BLE001
+            # v0.4.82: группа отклонена из-за фото («too big» / dimensions /
+            # «can't use file of type Document as Photo» — фото-документ из ЛС).
+            # Отправляем посты по одному: archive_post сам делает document-fallback
+            # для проблемного фото (симметрично scheduler._send_album_group).
+            if _is_photo_fallback_error(group_err):
+                log.warning(
+                    "Альбом (первый пост #%s) отклонён (%s) — архивирую посты по одному",
+                    first_post_id, type(group_err).__name__,
+                )
+                ok_any = False
+                for p in posts:
+                    if await archive_post(p, target_channel_id):
+                        ok_any = True
+                return ok_any
+            raise
         if result is None:
             log.warning("Не удалось архивировать альбом (первый пост #%s) — все retry исчерпаны", first_post_id)
             return False
