@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "macros.html" import status_badge, file_type_icon, source_icon, source_link, row_preview_attr, pagination_nav %}
+{% from "macros.html" import status_badge, file_type_icon, source_icon, source_link, row_preview_attr, pagination_nav, filter_panel, group_row %}
 {% from "partials/queue_form.html" import queue_form %}
 
 {% block title %}Очередь «{{ queue.name }}» — TG Media Queue Bot{% endblock %}
@@ -90,6 +90,8 @@
         <span><i class="bi bi-images"></i> Посты очереди ({{ total }}{% if pages > 1 %}, стр. {{ page }} из {{ pages }}{% endif %})</span>
         <span class="small text-muted">Наведите курсор на # / Тип / Источник — миниатюра медиа</span>
     </div>
+    {{ filter_panel("/queues/" ~ queue.id, statuses_check, current_statuses, group_options, current_group,
+                   sort_options, current_sort, current_dir) }}
     <div class="card-body p-0">
         {% if posts %}
         <div class="table-responsive">
@@ -101,12 +103,15 @@
                         <th>Источник</th>
                         <th>Статус</th>
                         <th>Теги</th>
-                        <th>Создан</th>
+                        <th>Добавлен</th>
+                        <th>Отправлен</th>
                         <th class="text-end">Действия</th>
                     </tr>
                 </thead>
                 <tbody>
-                    {% for p in posts %}
+                    {% for section in sections %}
+                    {% if current_group %}{{ group_row(8, section.label, section.posts|length) }}{% endif %}
+                    {% for p in section.posts %}
                     <tr id="post-{{ p.id }}" style="scroll-margin-top: 1rem;" {{ row_preview_attr(p.preview) }}>
                         <td class="tgq-preview-zone">{{ p.id }}</td>
                         <td class="tgq-preview-zone">{{ file_type_icon(p.file_type) }} {{ p.file_type }}</td>
@@ -140,6 +145,7 @@
                             {% else %}—{% endif %}
                         </td>
                         <td class="small text-muted">{{ p.created_at }}</td>
+                        <td class="small text-muted">{{ p.sent_at or '—' }}</td>
                         <td class="text-end">
                             <form method="post" action="/web/posts/{{ p.id }}/send_now" class="d-inline" data-confirm="Отправить пост #{{ p.id }} в канал прямо сейчас (без ожидания интервала очереди)?">
                                 <button type="submit" class="btn btn-sm btn-outline-primary" title="Отправить сейчас">
@@ -167,16 +173,17 @@
                         </td>
                     </tr>
                     {% endfor %}
+                    {% endfor %}
                 </tbody>
             </table>
         </div>
         {% else %}
         <div class="p-5 text-center text-muted">
             <i class="bi bi-images fs-1 d-block mb-3"></i>
-            <p class="mb-0">В этой очереди нет постов.</p>
+            <p class="mb-0">В этой очереди нет постов (или по текущим фильтрам ничего не найдено).</p>
         </div>
         {% endif %}
     </div>
 </div>
-{{ pagination_nav(page, pages, "/queues/" ~ queue.id, "") }}
+{{ pagination_nav(page, pages, "/queues/" ~ queue.id, filters_qs) }}
 {% endblock %}

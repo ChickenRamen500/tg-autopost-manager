@@ -332,3 +332,27 @@ body > .dropdown-menu {
 .tgq-row-preview .tgq-preview-error {
     opacity: 0.75;
 }
+
+/* --- v0.4.84: панель фильтров и секции группировки (Посты/Архив/Входящие/Очередь) --- */
+
+/* Строка-заголовок секции группировки (по очереди/источнику/типу) */
+.tgq-group-row > td {
+    background: rgba(108, 117, 125, 0.14);
+    font-size: 0.875rem;
+    padding-top: 0.35rem;
+    padding-bottom: 0.35rem;
+}
+
+/* Панель фильтров: чекбоксы и селекты — курсор-рука, компактные отступы */
+.tgq-filters .form-check-input {
+    cursor: pointer;
+}
+
+.tgq-filters .form-check-label {
+    cursor: pointer;
+    user-select: none;
+}
+
+.tgq-filters .form-select {
+    cursor: pointer;
+}

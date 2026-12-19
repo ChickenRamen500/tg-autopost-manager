@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "macros.html" import status_badge, file_type_icon, source_icon, source_link, row_preview_attr, pagination_nav %}
+{% from "macros.html" import status_badge, file_type_icon, source_icon, source_link, row_preview_attr, pagination_nav, filter_panel, group_row %}
 
 {% block title %}Посты — TG Media Queue Bot{% endblock %}
 
@@ -12,23 +12,17 @@
 {% endif %}
 <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
     <h1 class="h3 mb-0"><i class="bi bi-images"></i> Посты</h1>
-    <form method="get" action="/posts" class="d-flex align-items-center gap-2">
-        <label class="form-label mb-0 small text-muted">Статус:</label>
-        <select name="status" class="form-select form-select-sm" onchange="this.form.submit()" style="min-width: 180px;">
-            <option value="">— все —</option>
-            {% for s in statuses %}
-            <option value="{{ s }}" {% if current_status == s %}selected{% endif %}>{{ s }}</option>
-            {% endfor %}
-        </select>
-        {% if current_status %}
-        <a href="/posts" class="btn btn-sm btn-outline-secondary">Сбросить</a>
-        {% endif %}
-    </form>
+    <span class="badge bg-secondary">{{ total }} шт.</span>
 </div>
 
+{{ filter_panel("/posts", statuses_check, current_statuses, group_options, current_group,
+               sort_options, current_sort, current_dir) }}
+
 <p class="text-muted small">
-    Всего {{ total }} пост(ов), показана страница {{ page }} из {{ pages }} (по {{ page_size }}).
+    Все посты — и в очередях, и во Входящих, любые статусы. Показана страница {{ page }} из {{ pages }} (по {{ page_size }}).
     Наведите курсор на колонки # / Тип / Источник, чтобы увидеть миниатюру медиа.
+    Отметьте несколько статусов чекбоксами, чтобы показать их одновременно;
+    группировка собирает посты в секции (по очереди / источнику / типу).
 </p>
 
 {% if posts %}
@@ -43,12 +37,15 @@
                         <th>Источник</th>
                         <th>Очередь</th>
                         <th>Статус</th>
-                        <th>Создан</th>
+                        <th>Добавлен</th>
+                        <th>Отправлен</th>
                         <th class="text-end">Действия</th>
                     </tr>
                 </thead>
                 <tbody>
-                    {% for p in posts %}
+                    {% for section in sections %}
+                    {% if current_group %}{{ group_row(8, section.label, section.posts|length) }}{% endif %}
+                    {% for p in section.posts %}
                     <tr id="post-{{ p.id }}" style="scroll-margin-top: 1rem;" {{ row_preview_attr(p.preview) }}>
                         <td class="tgq-preview-zone">{{ p.id }}</td>
                         <td class="tgq-preview-zone">{{ file_type_icon(p.file_type) }} {{ p.file_type }}</td>
@@ -84,6 +81,7 @@
                             {% endif %}
                         </td>
                         <td class="small text-muted">{{ p.created_at }}</td>
+                        <td class="small text-muted">{{ p.sent_at or '—' }}</td>
                         <td class="text-end">
                             {% if p.retryable %}
                             <form method="post" action="/web/posts/{{ p.id }}/retry-download" class="d-inline"
@@ -101,21 +99,18 @@
                         </td>
                     </tr>
                     {% endfor %}
+                    {% endfor %}
                 </tbody>
             </table>
         </div>
     </div>
 </div>
-{% if current_status %}
-{{ pagination_nav(page, pages, "/posts", "status=" ~ current_status ~ "&") }}
-{% else %}
-{{ pagination_nav(page, pages, "/posts", "") }}
-{% endif %}
+{{ pagination_nav(page, pages, "/posts", filters_qs) }}
 {% else %}
 <div class="card">
     <div class="card-body p-5 text-center text-muted">
         <i class="bi bi-images fs-1 d-block mb-3"></i>
-        <p class="mb-0">Постов не найдено.</p>
+        <p class="mb-0">Постов не найдено (по текущим фильтрам).</p>
     </div>
 </div>
 {% endif %}

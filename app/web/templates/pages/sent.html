@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "macros.html" import status_badge, file_type_icon, source_icon, source_link, row_preview_attr, pagination_nav %}
+{% from "macros.html" import status_badge, file_type_icon, source_icon, source_link, row_preview_attr, pagination_nav, filter_panel, group_row %}
 
 {% block title %}Архив отправленных — TG Media Queue Bot{% endblock %}
 
@@ -9,9 +9,13 @@
     <span class="badge bg-success">{{ total }} шт.</span>
 </div>
 
+{{ filter_panel("/sent", statuses_check, current_statuses, group_options, current_group,
+               sort_options, current_sort, current_dir,
+               note='Архив по умолчанию показывает только отправленные посты (журнал публикаций: что и когда ушло в канал). Отметьте другие статусы, чтобы увидеть их здесь же — например, отправленные + дубликаты + ошибки «что опубликовано и что отброшено». Снятие всех галочек возвращает стандартный Архив.') }}
+
 <p class="text-muted small">
-    Отправленные посты (status = <code>sent</code>) из всех очередей — страница {{ page }} из {{ pages }} (по {{ page_size }}).
-    При удалении очереди sent-посты удаляются (не засоряют Входящие).
+    Страница {{ page }} из {{ pages }} (по {{ page_size }}).
+    При удалении очереди её sent-посты удаляются (не засоряют Входящие).
     Наведите курсор на колонки # / Тип / Источник, чтобы увидеть миниатюру медиа.
 </p>
 
@@ -26,12 +30,16 @@
                         <th>Тип</th>
                         <th>Источник</th>
                         <th>Очередь</th>
+                        <th>Статус</th>
+                        <th>Добавлен</th>
                         <th>Отправлен</th>
                         <th class="text-end">Действия</th>
                     </tr>
                 </thead>
                 <tbody>
-                    {% for p in posts %}
+                    {% for section in sections %}
+                    {% if current_group %}{{ group_row(8, section.label, section.posts|length) }}{% endif %}
+                    {% for p in section.posts %}
                     <tr id="post-{{ p.id }}" style="scroll-margin-top: 1rem;" {{ row_preview_attr(p.preview) }}>
                         <td class="tgq-preview-zone">{{ p.id }}</td>
                         <td class="tgq-preview-zone">{{ file_type_icon(p.file_type) }} {{ p.file_type }}</td>
@@ -46,6 +54,8 @@
                                 <span class="text-muted">—</span>
                             {% endif %}
                         </td>
+                        <td>{{ status_badge(p.status) }}</td>
+                        <td class="small text-muted">{{ p.created_at }}</td>
                         <td class="small text-muted">{{ p.sent_at or p.created_at }}</td>
                         <td class="text-end">
                             <form method="post" action="/web/posts/{{ p.id }}/delete" class="d-inline" data-confirm="Удалить пост #{{ p.id }} из архива?">
@@ -56,17 +66,18 @@
                         </td>
                     </tr>
                     {% endfor %}
+                    {% endfor %}
                 </tbody>
             </table>
         </div>
     </div>
 </div>
-{{ pagination_nav(page, pages, "/sent", "") }}
+{{ pagination_nav(page, pages, "/sent", filters_qs) }}
 {% else %}
 <div class="card">
     <div class="card-body p-5 text-center text-muted">
         <i class="bi bi-check2-circle fs-1 d-block mb-3"></i>
-        <p class="mb-0">Архив пуст — отправленных постов пока нет.</p>
+        <p class="mb-0">Архив пуст — отправленных постов пока нет (или фильтры ничего не нашли).</p>
     </div>
 </div>
 {% endif %}

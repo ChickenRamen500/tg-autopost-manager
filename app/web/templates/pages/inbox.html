@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "macros.html" import status_badge, file_type_icon, source_icon, source_link, pagination_nav %}
+{% from "macros.html" import status_badge, file_type_icon, source_icon, source_link, pagination_nav, filter_panel, group_row %}
 
 {% block title %}Входящие — TG Media Queue Bot{% endblock %}
 
@@ -15,6 +15,10 @@
     <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Закрыть"></button>
 </div>
 {% endif %}
+
+{{ filter_panel("/inbox", statuses_check, current_statuses, group_options, current_group,
+               sort_options, current_sort, current_dir,
+               note='Во Входящих нет отправленных постов — чекбокс «Отправлен» здесь не показывается. Сортировка только по дате добавления: альбомы и посты ещё не отправлялись.') }}
 
 <p class="text-muted small">
     Посты без очереди (queue_id = NULL). Посты с одинаковым media_group_id
@@ -85,7 +89,9 @@
                     </tr>
                 </thead>
                 <tbody>
-                    {% for g in groups %}
+                    {% for section in sections %}
+                    {% if current_group %}{{ group_row(7, section.label, section.groups|length) }}{% endif %}
+                    {% for g in section.groups %}
                     {% set p = g.first %}
                     <tr id="post-{{ p.id }}" style="scroll-margin-top: 1rem;"
                         {% if g.previews %}data-preview='{{ g.previews | tojson }}'{% endif %}>
@@ -205,17 +211,18 @@
                         </td>
                     </tr>
                     {% endfor %}
+                    {% endfor %}
                 </tbody>
             </table>
         </div>
     </div>
 </div>
-{{ pagination_nav(page, pages, "/inbox", "") }}
+{{ pagination_nav(page, pages, "/inbox", filters_qs) }}
 {% else %}
 <div class="card">
     <div class="card-body p-5 text-center text-muted">
         <i class="bi bi-inbox fs-1 d-block mb-3"></i>
-        <p class="mb-0">Входящие пусты.</p>
+        <p class="mb-0">Входящие пусты (или по текущим фильтрам ничего не найдено).</p>
     </div>
 </div>
 {% endif %}

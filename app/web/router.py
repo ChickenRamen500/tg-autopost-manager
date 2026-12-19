@@ -5,7 +5,7 @@ HTML-страницы (Jinja2 + Bootstrap 5) — пути без префикс�
   GET /queues      — список очередей + форма создания
   GET /queues/{id} — детали очереди с постами + форма редактирования
   GET /inbox       — входящие (queue_id IS NULL)
-  GET /posts       — все посты с фильтром ?status=
+  GET /posts       — все посты: чекбоксы статусов, группировка, сортировка (v0.4.84)
   GET /routing     — правила маршрутизации + форма
   GET /channels    — список каналов + форма создания + inline-редактирование
 
@@ -50,8 +50,9 @@ import math
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Request
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
@@ -84,6 +85,111 @@ templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
 # Статусы постов для UI (ТЗ §2.3.4)
 # ---------------------------------------------------------------------------
 POST_STATUSES = ("new", "downloading", "pending", "sent", "failed", "duplicate", "possible_duplicate")
+
+# --- v0.4.84: фильтры-чекбоксы + группировка/сортировка на страницах списков ---
+
+# Чекбоксы статусов: Посты/Очередь — все; Входящие — без «sent» (отправленных
+# во Входящих не бывает, мёртвый чекбокс не показываем).
+STATUS_CHECKBOXES_ALL = POST_STATUSES
+STATUS_CHECKBOXES_NO_SENT = tuple(s for s in POST_STATUSES if s != "sent")
+
+# Варианты группировки: «по очереди» имеет смысл только там, где посты из
+# разных очередей (Посты/Архив); на странице очереди и во Входящих её нет.
+GROUP_OPTIONS_FULL = (("queue", "по очереди"), ("source", "по источнику"), ("type", "по типу"))
+GROUP_OPTIONS_NO_QUEUE = (("source", "по источнику"), ("type", "по типу"))
+
+# Сортировка: «когда добавлен» / «когда отправлен». Во Входящих отправленных
+# нет — только дата добавления.
+SORT_OPTIONS_BOTH = (("created", "по дате добавления"), ("sent", "по дате отправки"))
+SORT_OPTIONS_CREATED = (("created", "по дате добавления"),)
+
+
+def _clean_statuses(values: list[str] | None) -> list[str]:
+    """Валидация статусов из query-string (?status=a&status=b): мусор отбрасывается."""
+    return [v for v in (values or []) if v in POST_STATUSES]
+
+
+def _filters_qs(
+    statuses: list[str], group: str, sort: str, sdir: str, default_sort: str, default_dir: str
+) -> str:
+    """Query-string текущих фильтров (с финальным '&') для ссылок пагинации.
+
+    Пагинация обязана сохранять выбранные чекбоксы/группировку/сортировку —
+    иначе со 2-й страницы фильтр «слетает» и пользователь видит нефильтрованный
+    хвост. Значения, равные дефолту страницы, не пишутся — URL остаётся чистым.
+    Пустая строка = фильтров нет.
+    """
+    pairs: list[tuple[str, str]] = [("status", s) for s in statuses]
+    if group:
+        pairs.append(("group", group))
+    if sort and sort != default_sort:
+        pairs.append(("sort", sort))
+    if sdir and sdir != default_dir:
+        pairs.append(("dir", sdir))
+    return urlencode(pairs) + "&" if pairs else ""
+
+
+def _group_key_of(post: dict[str, Any], group_by: str) -> tuple[Any, ...]:
+    """Ключ группы поста — тот же, по которому группирует SQL (_GROUP_EXPRS)."""
+    if group_by == "queue":
+        return ("queue", post.get("queue_id"))
+    if group_by == "source":
+        return ("source", (post.get("source_channel") or "").strip() or post.get("source_type"))
+    if group_by == "type":
+        return ("type", post.get("file_type"))
+    return ("", None)
+
+
+def _group_label_of(post: dict[str, Any], group_by: str, queues_by_id: dict[int, Any]) -> str:
+    """Человекочитаемый заголовок секции группировки."""
+    if group_by == "queue":
+        q = queues_by_id.get(post.get("queue_id")) if post.get("queue_id") else None
+        return q["name"] if q else "Входящие (без очереди)"
+    if group_by == "source":
+        st = post.get("source_type") or "—"
+        sc = (post.get("source_channel") or "").strip()
+        return f"{st} · {sc}" if sc else st
+    if group_by == "type":
+        return post.get("file_type") or "—"
+    return ""
+
+
+def _sections_flat(
+    posts: list[dict[str, Any]], group_by: str, queues_by_id: dict[int, Any]
+) -> list[dict[str, Any]]:
+    """Нарезает плоский список постов на секции по group_by (заголовки в UI).
+
+    Порядок по ключу группы уже задан SQL (ORDER BY <group_expr> ASC, …) —
+    здесь только определяются границы секций. Без группировки — одна секция.
+    """
+    if not group_by:
+        return [{"label": "", "posts": posts}]
+    sections: list[dict[str, Any]] = []
+    cur_key: tuple[Any, ...] | None = None
+    for p in posts:
+        key = _group_key_of(p, group_by)
+        if key != cur_key:
+            cur_key = key
+            sections.append({"label": _group_label_of(p, group_by, queues_by_id), "posts": []})
+        sections[-1]["posts"].append(p)
+    return sections
+
+
+def _sections_groups(
+    groups: list[dict[str, Any]], group_by: str, queues_by_id: dict[int, Any]
+) -> list[dict[str, Any]]:
+    """То же для «Входящих» — секции из ГРУПП (альбомов), ключ — по первому посту."""
+    if not group_by:
+        return [{"label": "", "groups": groups}]
+    sections: list[dict[str, Any]] = []
+    cur_key: tuple[Any, ...] | None = None
+    for g in groups:
+        key = _group_key_of(g["first"], group_by)
+        if key != cur_key:
+            cur_key = key
+            sections.append({"label": _group_label_of(g["first"], group_by, queues_by_id), "groups": []})
+        sections[-1]["groups"].append(g)
+    return sections
 
 
 def _redirect_back(request: Request) -> RedirectResponse:
@@ -220,22 +326,39 @@ async def page_queue_detail(
     queue_id: int,
     request: Request,
     page: int = 1,
+    status: list[str] | None = Query(default=None),
+    group: str | None = Query(default=None),
+    sort: str | None = Query(default=None),
+    sort_dir: str = Query(default="desc", alias="dir"),
     _user: str = Depends(verify_web_user),
 ) -> Any:
-    """Детали одной очереди + её посты с пагинацией (v0.4.83) + форма редактирования.
+    """Детали одной очереди + её посты с пагинацией (v0.4.83) + фильтры v0.4.84.
 
     Раньше лимит 100 постов без пагинации — при большом числе постов хвост
     очереди был недоступен. Теперь по 50 на страницу + пагинатор.
+    v0.4.84: чекбоксы статусов (несколько сразу), группировка по источнику/
+    типу, сортировка «когда добавлен/отправлен» в обе стороны.
     """
     q = await queues_repo.get_queue(queue_id)
     if q is None:
         raise HTTPException(status_code=404, detail=f"Очередь #{queue_id} не найдена")
+    statuses = _clean_statuses(status)
+    group = group if group in dict(GROUP_OPTIONS_NO_QUEUE) else ""
+    sort = sort if sort in dict(SORT_OPTIONS_BOTH) else "created"
+    sdir = sort_dir if sort_dir in ("asc", "desc") else "desc"
+
     PAGE_SIZE = 50
-    total = await posts_repo.count_queue_posts(queue_id)
+    total = await posts_repo.count_queue_posts(queue_id, statuses=statuses)
     pages = max(1, math.ceil(total / PAGE_SIZE))
     page = max(1, min(page, pages))
     posts = await posts_repo.list_queue_posts(
-        queue_id, limit=PAGE_SIZE, offset=(page - 1) * PAGE_SIZE
+        queue_id,
+        statuses=statuses,
+        group_by=group or None,
+        sort_by=sort,
+        sort_dir=sdir,
+        limit=PAGE_SIZE,
+        offset=(page - 1) * PAGE_SIZE,
     )
     await _attach_duplicate_refs(posts)  # ссылки «похож на #N» для дубликатов
     # v0.4.83: флаг «можно перекачать» для кнопки ⟳ (нет файла + HTTP-ссылка)
@@ -245,6 +368,7 @@ async def page_queue_detail(
     # (data-preview → панель с миниатюрой при наведении на # / Тип / Источник).
     for p in posts:
         p["preview"] = _preview_entry(p)
+    sections = _sections_flat(posts, group, {})
     pending = await queues_repo.count_pending(queue_id)
     channels = await channels_repo.list_channels(active_only=False)
     ctx = {
@@ -252,6 +376,15 @@ async def page_queue_detail(
         "active_page": "queues",
         "queue": q,
         "posts": posts,
+        "sections": sections,
+        "statuses_check": STATUS_CHECKBOXES_ALL,
+        "current_statuses": statuses,
+        "group_options": GROUP_OPTIONS_NO_QUEUE,
+        "current_group": group,
+        "sort_options": SORT_OPTIONS_BOTH,
+        "current_sort": sort,
+        "current_dir": sdir,
+        "filters_qs": _filters_qs(statuses, group, sort, sdir, "created", "desc"),
         "pending_count": pending,
         "channels": channels,
         "total": total,
@@ -378,9 +511,13 @@ async def web_post_preview(
 async def page_inbox(
     request: Request,
     page: int = 1,
+    status: list[str] | None = Query(default=None),
+    group: str | None = Query(default=None),
+    sort: str | None = Query(default=None),
+    sort_dir: str = Query(default="desc", alias="dir"),
     _user: str = Depends(verify_web_user),
 ) -> Any:
-    """Входящие посты (queue_id IS NULL) с пагинацией (v0.4.83) + выбор очереди.
+    """Входящие посты (queue_id IS NULL) с пагинацией (v0.4.83) + фильтры v0.4.84.
 
     Посты с одинаковым media_group_id группируются в одну строку с указанием
     количества картинок (например «4 фото»). При назначении такой группы
@@ -388,21 +525,35 @@ async def page_inbox(
     Для каждой строки формируется data-preview (до 4 медиа) — hover-миниатюра.
 
     Пагинация по ГРУППАМ (альбом не разрывается между страницами).
-    Раньше лимит 200 без пагинации — хвост списка был недоступен.
+    v0.4.84: чекбоксы статусов (без «sent» — отправленных во Входящих нет),
+    группировка по источнику/типу, направление сортировки (сверху свежие
+    или старые). «По очереди» группировать нечего — все без очереди.
     """
+    statuses = [s for s in _clean_statuses(status) if s != "sent"]
+    group = group if group in dict(GROUP_OPTIONS_NO_QUEUE) else ""
+    sort = "created"
+    sdir = sort_dir if sort_dir in ("asc", "desc") else "desc"
+
     PAGE_SIZE = 50
     groups, total = await posts_repo.list_inbox_grouped(
-        limit=PAGE_SIZE, offset=(max(1, page) - 1) * PAGE_SIZE
+        statuses=statuses or None,
+        sort_dir=sdir,
+        limit=PAGE_SIZE,
+        offset=(max(1, page) - 1) * PAGE_SIZE,
     )
     pages = max(1, math.ceil(total / PAGE_SIZE))
     clamped = max(1, min(page, pages))
     if clamped != page:
         # страница клампилась (например, ?page=99) — перечитываем данные
         groups, _ = await posts_repo.list_inbox_grouped(
-            limit=PAGE_SIZE, offset=(clamped - 1) * PAGE_SIZE
+            statuses=statuses or None,
+            sort_dir=sdir,
+            limit=PAGE_SIZE,
+            offset=(clamped - 1) * PAGE_SIZE,
         )
     page = clamped
     queues = await queues_repo.list_queues(active_only=False)
+    queues_by_id = {q["id"]: q for q in queues}
     # Фидбек «дубликат чего?»: ссылка на пост-оригинал для возможных дубликатов.
     await _attach_duplicate_refs([g["first"] for g in groups])
     for g in groups:
@@ -417,11 +568,21 @@ async def page_inbox(
             if len(previews) >= 4:
                 break
         g["previews"] = previews
+    sections = _sections_groups(groups, group, queues_by_id)
     ctx = {
         "request": request,
         "active_page": "inbox",
         "groups": groups,
+        "sections": sections,
         "queues": queues,
+        "statuses_check": STATUS_CHECKBOXES_NO_SENT,
+        "current_statuses": statuses,
+        "group_options": GROUP_OPTIONS_NO_QUEUE,
+        "current_group": group,
+        "sort_options": SORT_OPTIONS_CREATED,
+        "current_sort": sort,
+        "current_dir": sdir,
+        "filters_qs": _filters_qs(statuses, group, sort, sdir, "created", "desc"),
         "total": total,
         "page": page,
         "pages": pages,
@@ -435,28 +596,59 @@ async def page_inbox(
 async def page_sent(
     request: Request,
     page: int = 1,
+    status: list[str] | None = Query(default=None),
+    group: str | None = Query(default=None),
+    sort: str | None = Query(default=None),
+    sort_dir: str = Query(default="desc", alias="dir"),
     _user: str = Depends(verify_web_user),
 ) -> Any:
-    """Архив отправленных постов (status='sent') с пагинацией.
+    """Архив отправленных постов с пагинацией + фильтры v0.4.84.
 
-    Сюда попадают посты из активных очередей после успешной отправки в канал.
+    По умолчанию — только status='sent' (журнал публикаций: что и когда
+    ушло в канал). v0.4.84: чекбоксами можно ДОБАВИТЬ другие статусы
+    (дубликаты/ошибки/…) — «что опубликовано и что отброшено» на одной
+    странице; группировка по очереди/источнику/типу, сортировка по дате
+    отправки/добавления. Пустой выбор статусов = стандартный Архив.
+
     При удалении очереди sent посты удаляются (remove_queue), а не засоряют Inbox.
     """
+    statuses = _clean_statuses(status) or ["sent"]
+    group = group if group in dict(GROUP_OPTIONS_FULL) else ""
+    sort = sort if sort in dict(SORT_OPTIONS_BOTH) else "sent"
+    sdir = sort_dir if sort_dir in ("asc", "desc") else "desc"
+
     PAGE_SIZE = 50
-    total = await posts_repo.count_sent()
+    total = await posts_repo.count_sent(statuses=statuses)
     pages = max(1, math.ceil(total / PAGE_SIZE))
     page = max(1, min(page, pages))
 
-    sent_posts = await posts_repo.list_sent(limit=PAGE_SIZE, offset=(page - 1) * PAGE_SIZE)
+    sent_posts = await posts_repo.list_sent(
+        statuses=statuses,
+        group_by=group or None,
+        sort_by=sort,
+        sort_dir=sdir,
+        limit=PAGE_SIZE,
+        offset=(page - 1) * PAGE_SIZE,
+    )
     queues = await queues_repo.list_queues(active_only=False)
     queues_by_id = {q["id"]: q for q in queues}
     for p in sent_posts:
         p["queue_obj"] = queues_by_id.get(p["queue_id"]) if p["queue_id"] else None
         p["preview"] = _preview_entry(p)
+    sections = _sections_flat(sent_posts, group, queues_by_id)
     ctx = {
         "request": request,
         "active_page": "sent",
         "posts": sent_posts,
+        "sections": sections,
+        "statuses_check": STATUS_CHECKBOXES_ALL,
+        "current_statuses": statuses,
+        "group_options": GROUP_OPTIONS_FULL,
+        "current_group": group,
+        "sort_options": SORT_OPTIONS_BOTH,
+        "current_sort": sort,
+        "current_dir": sdir,
+        "filters_qs": _filters_qs(statuses, group, sort, sdir, "sent", "desc"),
         "total": total,
         "page": page,
         "pages": pages,
@@ -468,41 +660,64 @@ async def page_sent(
 @router.get("/posts")
 async def page_posts(
     request: Request,
-    status: str | None = None,
+    status: list[str] | None = Query(default=None),
+    group: str | None = Query(default=None),
+    sort: str | None = Query(default=None),
+    sort_dir: str = Query(default="desc", alias="dir"),
     page: int = 1,
     _user: str = Depends(verify_web_user),
 ) -> Any:
-    """Все посты с опциональным фильтром по статусу и пагинацией.
+    """Все посты с фильтром-чекбоксами по статусам + пагинацией (v0.4.84).
 
     Заменяет прежний обход list_queue_posts по всем очередям (лимит 500 на
-    очередь + срез [:200]): один запрос list_all с ORDER BY id DESC —
-    пагинация видит ВСЕ посты, не только первые 200.
+    очередь + срез [:200]): один запрос list_all с пагинацией — видны ВСЕ посты.
+    v0.4.84: несколько статусов сразу (раньше — выпадающий список с одним),
+    группировка по очереди/источнику/типу (секции с заголовками), сортировка
+    «когда добавлен/отправлен» в обе стороны (неотправленные — в конце).
+    Старые ссылки ?status=new продолжают работать (одиночное значение).
     """
-    if status and status not in POST_STATUSES:
-        status = None
+    statuses = _clean_statuses(status)
+    group = group if group in dict(GROUP_OPTIONS_FULL) else ""
+    sort = sort if sort in dict(SORT_OPTIONS_BOTH) else "created"
+    sdir = sort_dir if sort_dir in ("asc", "desc") else "desc"
 
     PAGE_SIZE = 50
-    total = await posts_repo.count_all(status)
+    total = await posts_repo.count_all(statuses=statuses)
     pages = max(1, math.ceil(total / PAGE_SIZE))
     page = max(1, min(page, pages))
 
     queues = await queues_repo.list_queues(active_only=False)
     queues_by_id = {q["id"]: q for q in queues}
 
-    posts = await posts_repo.list_all(status=status, limit=PAGE_SIZE, offset=(page - 1) * PAGE_SIZE)
+    posts = await posts_repo.list_all(
+        statuses=statuses,
+        group_by=group or None,
+        sort_by=sort,
+        sort_dir=sdir,
+        limit=PAGE_SIZE,
+        offset=(page - 1) * PAGE_SIZE,
+    )
     # Фидбек «дубликат чего?» + причина ошибки — те же ссылки, что во Входящих.
     await _attach_duplicate_refs(posts)
     for p in posts:
         p["queue_obj"] = queues_by_id.get(p["queue_id"]) if p["queue_id"] else None
         p["preview"] = _preview_entry(p)
         p["retryable"] = _is_retryable(p)  # v0.4.83: кнопка ⟳ перекачки
+    sections = _sections_flat(posts, group, queues_by_id)
 
     ctx = {
         "request": request,
         "active_page": "posts",
         "posts": posts,
-        "statuses": POST_STATUSES,
-        "current_status": status,
+        "sections": sections,
+        "statuses_check": STATUS_CHECKBOXES_ALL,
+        "current_statuses": statuses,
+        "group_options": GROUP_OPTIONS_FULL,
+        "current_group": group,
+        "sort_options": SORT_OPTIONS_BOTH,
+        "current_sort": sort,
+        "current_dir": sdir,
+        "filters_qs": _filters_qs(statuses, group, sort, sdir, "created", "desc"),
         "total": total,
         "page": page,
         "pages": pages,

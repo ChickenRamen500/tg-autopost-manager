@@ -92,3 +92,80 @@
 </nav>
 {% endif %}
 {%- endmacro %}
+
+{# v0.4.84: строка-заголовок секции группировки (по очереди/источнику/типу) #}
+{% macro group_row(colspan, label, count) -%}
+<tr class="tgq-group-row">
+    <td colspan="{{ colspan }}">
+        <i class="bi bi-collection me-1 text-muted"></i>
+        <strong>{{ label }}</strong>
+        <span class="badge bg-secondary-subtle text-secondary-emphasis ms-2">{{ count }} шт.</span>
+    </td>
+</tr>
+{%- endmacro %}
+
+{# v0.4.84: панель фильтров списков (Посты/Архив/Входящие/Очередь):
+   чекбоксы статусов (несколько сразу) + группировка + сортировка.
+   Смена любого контрола отправляет форму (страница сбрасывается на 1-ю),
+   «Сбросить» возвращает страницу к виду по умолчанию.
+   statuses — какие статусы показывать чекбоксами (на странице без каких-то
+   статусов их и не должно быть: во Входящих нет «Отправлен» и т.п.). #}
+{% macro filter_panel(action, statuses, current_statuses, group_options, current_group, sort_options, current_sort, current_dir, note='') -%}
+<form method="get" action="{{ action }}" class="card mb-3 tgq-filters" id="tgq-filters">
+    <div class="card-body py-2">
+        <div class="d-flex flex-wrap gap-3 align-items-center">
+            {% if statuses %}
+            <div class="d-flex flex-wrap gap-2 align-items-center">
+                <span class="small text-muted text-nowrap">
+                    <i class="bi bi-funnel"></i> Статус:
+                </span>
+                {% for s in statuses %}
+                <label class="form-check form-check-inline m-0 text-nowrap">
+                    <input class="form-check-input mt-0" type="checkbox" name="status" value="{{ s }}"
+                           {% if s in current_statuses %}checked{% endif %} onchange="this.form.submit()">
+                    <span class="form-check-label small">{{ status_badge(s) }}</span>
+                </label>
+                {% endfor %}
+                <span class="form-text small text-muted mb-0">не отмечено — все</span>
+            </div>
+            {% endif %}
+            {% if group_options %}
+            <div class="d-flex align-items-center gap-1">
+                <label class="small text-muted text-nowrap mb-0">Группировка:</label>
+                <select name="group" class="form-select form-select-sm w-auto" onchange="this.form.submit()">
+                    <option value="">— без —</option>
+                    {% for v, lbl in group_options %}
+                    <option value="{{ v }}" {% if current_group == v %}selected{% endif %}>{{ lbl }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            {% endif %}
+            {% if sort_options %}
+            <div class="d-flex align-items-center gap-1">
+                <label class="small text-muted text-nowrap mb-0">Сортировка:</label>
+                <select name="sort" class="form-select form-select-sm w-auto"
+                        {% if sort_options|length < 2 %}disabled{% else %}onchange="this.form.submit()"{% endif %}>
+                    {% for v, lbl in sort_options %}
+                    <option value="{{ v }}" {% if current_sort == v %}selected{% endif %}>{{ lbl }}</option>
+                    {% endfor %}
+                </select>
+                <select name="dir" class="form-select form-select-sm w-auto" onchange="this.form.submit()"
+                        aria-label="Направление сортировки">
+                    <option value="desc" {% if current_dir == 'desc' %}selected{% endif %}>↓ новые сверху</option>
+                    <option value="asc" {% if current_dir == 'asc' %}selected{% endif %}>↑ старые сверху</option>
+                </select>
+            </div>
+            {% endif %}
+            <div class="d-flex gap-2 ms-auto">
+                <button type="submit" class="btn btn-sm btn-outline-secondary">
+                    <i class="bi bi-arrow-repeat"></i> Применить
+                </button>
+                <a href="{{ action }}" class="btn btn-sm btn-outline-secondary" title="Сбросить фильтры и вернуться к стандартному виду">
+                    Сбросить
+                </a>
+            </div>
+        </div>
+        {% if note %}<div class="form-text mt-2 mb-0">{{ note }}</div>{% endif %}
+    </div>
+</form>
+{%- endmacro %}
