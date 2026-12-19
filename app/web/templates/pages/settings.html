@@ -1,0 +1,263 @@
+{% extends "base.html" %}
+
+{% block title %}Настройки — TG Media Queue Bot{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+    <h1 class="h3 mb-0"><i class="bi bi-gear"></i> Настройки</h1>
+</div>
+
+{% if msg %}
+<div class="alert alert-success alert-dismissible fade show" role="alert">
+    {{ msg }}
+    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Закрыть"></button>
+</div>
+{% endif %}
+
+<p class="text-muted small">
+    Значения применяются <strong>сразу после сохранения</strong>, без перезапуска контейнера.
+    Если поле ни разу не меняли — используется значение по умолчанию из файла <code>.env</code>
+    (оно указано в подсказке). Числа ограничены разумными пределами: слишком большое или
+    отрицательное значение будет приведено к ближайшей границе.
+</p>
+
+<form method="post" action="/web/settings/save">
+
+{# ============ Скачивание ============ #}
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-cloud-download"></i> Скачивание файлов (worker)</div>
+    <div class="card-body">
+        <div class="row g-4">
+            <div class="col-md-6">
+                <label class="form-label" for="download-timeout">
+                    <strong>Таймаут скачивания, сек</strong>
+                </label>
+                <input type="number" min="5" max="3600" step="5" class="form-control" id="download-timeout"
+                       name="download_timeout" value="{{ s_download_timeout }}" style="max-width: 220px;">
+                <div class="form-text">
+                    На что влияет: сколько секунд ждать скачивание одного файла из внешнего
+                    источника (Gelbooru, X.com, Pikabu, Pixiv). Если источник медленный или
+                    файл большой, а вы видите ошибки <code>Timeout при скачивании</code> —
+                    увеличьте значение (например, до 300–600). Слишком большое значение
+                    заставляет worker надолго «зависать» на одном файле. По умолчанию
+                    (.env): {{ env_download_timeout }} сек.
+                </div>
+            </div>
+            <div class="col-md-6">
+                <label class="form-label" for="download-attempts">
+                    <strong>Лимит попыток скачивания</strong>
+                </label>
+                <input type="number" min="1" max="10" class="form-control" id="download-attempts"
+                       name="download_attempts" value="{{ s_download_attempts }}" style="max-width: 220px;">
+                <div class="form-text">
+                    На что влияет: сколько раз пробовать скачать файл, прежде чем пост получит
+                    статус «Ошибка» с текстом <code>Лимит попыток: …</code>. Больше попыток —
+                    выше шанс дождаться восстановления источника, но дольше держит пост
+                    «в работе». По умолчанию (.env): {{ env_download_attempts }}.
+                </div>
+            </div>
+            <div class="col-md-6">
+                <label class="form-label" for="retry-delay">
+                    <strong>Пауза между попытками скачивания, сек</strong>
+                </label>
+                <input type="number" min="0" max="3600" step="5" class="form-control" id="retry-delay"
+                       name="retry_delay" value="{{ s_retry_delay }}" style="max-width: 220px;">
+                <div class="form-text">
+                    На что влияет: раньше повторные попытки шли мгновенно и все попытки
+                    сгорали за несколько секунд при кратковременном пропадании интернета —
+                    пост сразу в «Ошибках». Теперь повтор происходит через эту паузу
+                    (источник/сеть успевают восстановиться). 0 — мгновенные повторы,
+                    как раньше. Рекомендуется 30–60 сек.
+                </div>
+            </div>
+            <div class="col-md-6">
+                <label class="form-label" for="stale-timeout">
+                    <strong>Сброс «зависших» задач через, мин</strong>
+                </label>
+                <input type="number" min="1" max="1440" class="form-control" id="stale-timeout"
+                       name="stale_timeout" value="{{ s_stale_timeout }}" style="max-width: 220px;">
+                <div class="form-text">
+                    На что влияет: если worker аварийно прервался посреди скачивания
+                    (перезапуск контейнера, зависание), задача «зависает» в состоянии
+                    «In progress». Через указанное количество минут такая задача
+                    автоматически возвращается в очередь и скачивается заново.
+                    Меньше 10 минут ставить не стоит — долгое скачивание большого файла
+                    будет ложно принято за зависание.
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+{# ============ Отправка ============ #}
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-send"></i> Отправка постов в каналы (scheduler)</div>
+    <div class="card-body">
+        <div class="row g-4">
+            <div class="col-md-6">
+                <label class="form-label" for="send-attempts">
+                    <strong>Лимит попыток отправки</strong>
+                </label>
+                <input type="number" min="1" max="10" class="form-control" id="send-attempts"
+                       name="send_attempts" value="{{ s_send_attempts }}" style="max-width: 220px;">
+                <div class="form-text">
+                    На что влияет: сколько раз пробовать отправить пост в канал, прежде чем
+                    он перейдёт в «Ошибка» и придёт уведомление. Ошибки сети и лимиты
+                    Telegram (429) ретраятся автоматически. По умолчанию (.env):
+                    {{ env_send_attempts }}.
+                </div>
+            </div>
+            <div class="col-md-6">
+                <label class="form-label" for="send-throttle">
+                    <strong>Пауза между отправками, сек</strong>
+                </label>
+                <input type="number" min="0.3" max="120" step="0.1" class="form-control" id="send-throttle"
+                       name="send_throttle" value="{{ s_send_throttle }}" style="max-width: 220px;">
+                <div class="form-text">
+                    На что влияет: минимальная пауза между двумя отправками в одну и ту же
+                    очередь — защита от лимита Telegram (ошибка 429 Too Many Requests).
+                    При частых 429 увеличьте значение. Уменьшение ниже 1 сек не
+                    рекомендуется. По умолчанию (.env): {{ env_send_throttle }} сек.
+                </div>
+            </div>
+            <div class="col-md-6">
+                <label class="form-label" for="uncertain-delay">
+                    <strong>Пауза перед «осторожным» повтором, сек</strong>
+                </label>
+                <input type="number" min="1" max="600" step="1" class="form-control" id="uncertain-delay"
+                       name="uncertain_delay" value="{{ s_uncertain_delay }}" style="max-width: 220px;">
+                <div class="form-text">
+                    На что влияет: при обрыве интернета в момент отправки сообщение МОГЛО
+                    дойти до Telegram (потерян только ответ). Мгновенный повтор в такой
+                    ситуации создавал дубли поста в канале. Теперь система ждёт эту паузу
+                    (сеть успевает восстановиться) и делает ровно один осторожный повтор.
+                </div>
+            </div>
+            <div class="col-md-6">
+                <label class="form-label" for="notify-threshold">
+                    <strong>Порог уведомления «постов мало», шт</strong>
+                </label>
+                <input type="number" min="0" max="1000" class="form-control" id="notify-threshold"
+                       name="notify_threshold" value="{{ s_notify_threshold }}" style="max-width: 220px;">
+                <div class="form-text">
+                    На что влияет: когда в активной очереди остаётся меньше постов, чем это
+                    число, бот присылает уведомление «скоро закончатся посты — добавьте
+                    новые». 0 — уведомление отключено. То же значение настраивается
+                    командой бота.
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+{# ============ Дубликаты ============ #}
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-copy"></i> Поиск дубликатов (pHash)</div>
+    <div class="card-body">
+        <div class="row g-4">
+            <div class="col-md-6">
+                <div class="form-check form-switch">
+                    <input class="form-check-input" type="checkbox" id="phash-enabled"
+                           name="phash_enabled" {% if s_phash_enabled %}checked{% endif %}>
+                    <label class="form-check-label" for="phash-enabled">
+                        <strong>Визуальный поиск дубликатов</strong>
+                    </label>
+                </div>
+                <div class="form-text">
+                    На что влияет: каждому изображению вычисляется «отпечаток» (pHash).
+                    Если новый пост похож на уже существующий — он помечается
+                    «Возможный дубль» и ждёт вашей проверки, а не уходит в канал
+                    автоматически. Выключите, если дубликаты не важны — все посты будут
+                    идти сразу в очередь.
+                </div>
+            </div>
+            <div class="col-md-6">
+                <label class="form-label" for="phash-distance">
+                    <strong>Порог схожести (расстояние Хэмминга)</strong>
+                </label>
+                <input type="number" min="0" max="32" class="form-control" id="phash-distance"
+                       name="phash_distance" value="{{ s_phash_distance }}" style="max-width: 220px;">
+                <div class="form-text">
+                    На что влияет: насколько «похожими» считаются две картинки.
+                    0 — только точные копии; 5 — устойчиво к пережатию/уменьшению
+                    (рекомендуется); выше 8 — много ложных срабатываний (разные картинки
+                    будут помечаться как дубликаты). По умолчанию (.env):
+                    {{ env_phash_distance }}.
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+{# ============ Приём и файлы ============ #}
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-inbox"></i> Приём из лички и файлы</div>
+    <div class="card-body">
+        <div class="row g-4">
+            <div class="col-md-6">
+                <div class="form-check form-switch">
+                    <input class="form-check-input" type="checkbox" id="ask-video-dm"
+                           name="ask_video_processing_dm" {% if s_ask_video_dm %}checked{% endif %}>
+                    <label class="form-check-label" for="ask-video-dm">
+                        <strong>Спрашивать «нужна обработка?» для видео и картинок из лички</strong>
+                    </label>
+                </div>
+                <div class="form-text">
+                    На что влияет: при отправке медиа боту в личку бот спрашивает, нужна ли
+                    обработка (замазывание/кроп). Выкл → медиа уходит как есть, без вопроса.
+                    Если включено и ответа нет 30 минут — уйдёт как есть.
+                </div>
+            </div>
+            <div class="col-md-6">
+                <div class="form-check form-switch">
+                    <input class="form-check-input" type="checkbox" id="auto-delete-files"
+                           name="auto_delete_sent_files" {% if s_auto_delete_files %}checked{% endif %}>
+                    <label class="form-check-label" for="auto-delete-files">
+                        <strong>Удалять файл с диска после отправки</strong>
+                    </label>
+                </div>
+                <div class="form-text">
+                    На что влияет: экономит место на диске — скачанные файлы (Gelbooru,
+                    X.com, расширение) удаляются сразу после успешной отправки в канал.
+                    Удаляются только файлы, которые можно перекачать заново по ссылке;
+                    ваши локальные файлы из файлового браузера не трогаются. Выключите,
+                    если хотите хранить копии всех отправленных медиа.
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+{# ============ Служебное ============ #}
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-tools"></i> Служебное</div>
+    <div class="card-body">
+        <div class="row g-4">
+            <div class="col-md-6">
+                <label class="form-label" for="restart-hours">
+                    <strong>Автоперезапуск контейнера каждые N часов</strong>
+                </label>
+                <div class="input-group" style="max-width: 220px;">
+                    <input type="number" min="0" max="168" class="form-control" id="restart-hours"
+                           name="restart_interval_hours" value="{{ s_restart_hours }}">
+                    <span class="input-group-text">ч</span>
+                </div>
+                <div class="form-text">
+                    На что влияет: 0 = выключено. Контейнер останавливается аккуратно
+                    (SIGTERM, завершение текущих отправок) и запускается заново — помогает
+                    при утечках памяти и зависаниях при длительной работе. Изменение
+                    применяется в течение 5 минут (период проверки).
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="d-flex gap-2 mb-4">
+    <button type="submit" class="btn btn-primary">
+        <i class="bi bi-save"></i> Сохранить настройки
+    </button>
+    <a href="/settings" class="btn btn-outline-secondary">Сбросить форму</a>
+</div>
+</form>
+{% endblock %}

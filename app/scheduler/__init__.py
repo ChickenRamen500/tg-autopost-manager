@@ -32,6 +32,7 @@ from app.repositories import (
 from app.repositories import (
     queues as queues_repo,
 )
+from app.services import runtime_settings as rt
 from app.services.queue_time import handle_end_strategy, is_in_time_window
 from app.utils.telegram_files import extract_file_id_from_message
 
@@ -65,6 +66,150 @@ def _is_photo_fallback_error(e: Exception) -> bool:
     """True — Telegram отклонил фото, уходим в fallback на document."""
     s = str(e).lower()
     return any(marker in s for marker in _PHOTO_FALLBACK_MARKERS)
+
+
+async def _fetch_tg_file_to_disk(post: dict[str, Any]) -> str | None:
+    """Скачивает файл поста из Telegram (local Bot API) на диск. None — не вышло.
+
+    Для фото-документов из ЛС/форвардов (v0.4.83): файл НЕ скачивался при приёме
+    (стратегия file_id, ТЗ §2.1.1), но для отправки КАК ФОТО (с пережатием >10 МБ)
+    файл нужен на диске. Механизм тот же, что в processing.fetch_telegram_video:
+    getFile (сервер докачивает файл, если его ещё нет) → чтение из volume
+    bot-api-data по candidates-путям. Отличие — БЕЗ ретраев с паузами: это путь
+    отправки, долгое ожидание недопустимо; при неудаче сразу возвращаем None
+    (вызывающий код уйдёт в send_document-fallback).
+
+    Файл сохраняется в media_dir/send_<post_id>.<ext> и регистрируется в
+    posts.file_path — повторные отправки пойдут по файлу (стратегия 2).
+    """
+    from pathlib import Path
+
+    from app.utils.local_bot_api import _resolve_local_file_candidates
+
+    post_id = post["id"]
+    tg_file_id = post.get("tg_file_id")
+    if not tg_file_id:
+        return None
+    try:
+        from app.bot.runtime import get_bot
+
+        bot = get_bot()
+        file_info = await bot.get_file(tg_file_id)
+        if not file_info or not file_info.file_path:
+            log.warning("Пост #%s: getFile не вернул file_path — скачивание невозможно", post_id)
+            return None
+
+        # Расширение из mime (для корректного имени файла при загрузке в TG)
+        mime = (post.get("mime_type") or "").lower()
+        ext = ".jpg"
+        if "png" in mime:
+            ext = ".png"
+        elif "webp" in mime:
+            ext = ".webp"
+        elif "gif" in mime:
+            ext = ".gif"
+
+        settings.media_dir.mkdir(parents=True, exist_ok=True)
+        dest = Path(settings.media_dir) / f"send_{post_id}{ext}"
+
+        for cand in _resolve_local_file_candidates(file_info.file_path):
+            try:
+                if not cand.is_file() or cand.stat().st_size <= 0:
+                    continue
+                size_a = cand.stat().st_size
+                await asyncio.sleep(0.5)  # файл мог ещё дописываться сервером
+                if not cand.is_file() or cand.stat().st_size != size_a:
+                    continue
+                with open(cand, "rb") as fsrc, open(dest, "wb") as fdst:
+                    while True:
+                        chunk = fsrc.read(1 << 20)
+                        if not chunk:
+                            break
+                        fdst.write(chunk)
+                # Регистрируем файл в БД — повторные отправки по файлу (стратегия 2)
+                await posts_repo.set_file_info(
+                    post_id, file_path=str(dest), file_size=dest.stat().st_size
+                )
+                log.info(
+                    "Пост #%s: фото-документ скачан из Telegram → %s (%d байт)",
+                    post_id, dest, dest.stat().st_size,
+                )
+                return str(dest)
+            except OSError as e:
+                log.warning("Пост #%s: candidate %s нечитаем: %s", post_id, cand, e)
+        log.warning("Пост #%s: файл не найден в volume bot-api-data — отправлю как document", post_id)
+        return None
+    except Exception as e:  # noqa: BLE001 — скачивание не должно ломать отправку
+        log.warning("Пост #%s: скачивание файла из Telegram не удалось: %s", post_id, e)
+        return None
+
+
+async def _send_downloaded_photo_as_photo(
+    post: dict[str, Any], chat_id: int, caption: str | None
+) -> bool:
+    """Пробует отправить фото-документ КАК ФОТО (v0.4.83).
+
+    Сценарий: пользователь отправил большую картинку ФАЙЛОМ (иначе клиент
+    Telegram пережал бы её в photo) → tg_file_id ссылается на документ →
+    send_photo(file_id) отклонён («can't use file of type Document as Photo»).
+    Раньше (v0.4.82) пост просто уходил как document — файл в канале,
+    «сжатие больших картинок перестало работать». Теперь: скачиваем файл из
+    local Bot API → пережимаем >10 МБ (compress_photo_for_telegram) →
+    отправляем НАСТОЯЩИМ photo (картинка в канале, как ожидает пользователь).
+
+    Возвращает True при успехе. Любая неудача → False (вызывающий код
+    уходит в send_document с тем же file_id — прежний fallback v0.4.82).
+    """
+    from aiogram.types import FSInputFile
+
+    post_id = post["id"]
+    file_path = await _fetch_tg_file_to_disk(post)
+    if not file_path:
+        return False
+
+    send_path = file_path
+    compressed_tmp: str | None = None
+    try:
+        if os.path.getsize(file_path) > _TELEGRAM_PHOTO_MAX_BYTES:
+            try:
+                from app.services.media.transcode import compress_photo_for_telegram
+
+                compressed = await compress_photo_for_telegram(file_path)
+            except Exception as e:  # noqa: BLE001
+                log.warning("Пост #%s: пережатие фото не удалось: %s", post_id, e)
+                compressed = None
+            if compressed:
+                send_path = compressed
+                compressed_tmp = compressed
+                log.info(
+                    "Пост #%s: фото-документ %d байт пережат → %d байт — отправляю как photo",
+                    post_id, os.path.getsize(file_path), os.path.getsize(send_path),
+                )
+            else:
+                # Пережать не удалось — файл >10 МБ как photo не примут
+                log.info("Пост #%s: пережать не удалось (>10 МБ) — отправлю как document", post_id)
+                return False
+
+        from app.bot.runtime import get_bot
+
+        bot = get_bot()
+        try:
+            result = await bot.send_photo(
+                chat_id=chat_id, photo=FSInputFile(send_path), caption=caption
+            )
+        except Exception as e:  # noqa: BLE001
+            # Даже с диска фото может не пройти (dimensions и т.п.) — тогда document
+            log.warning("Пост #%s: send_photo с диска отклонён (%s) — fallback на document", post_id, type(e).__name__)
+            return False
+        await _capture_sent_file_id(post_id, result)
+        log.info("Пост #%s отправлен как photo (скачан и пережат из Telegram)", post_id)
+        return True
+    finally:
+        if compressed_tmp:
+            try:
+                os.remove(compressed_tmp)
+            except OSError:
+                pass
 
 
 # --- Классификация сетевых ошибок отправки (v0.4.67, фикс «пост уходит 3 раза») ---
@@ -262,7 +407,7 @@ async def _auto_delete_sent_files(post_ids: list[int]) -> None:
     отправки по несуществующему пути корректно обрабатывается через
     FileMissingError. Ошибки удаления не влияют на результат отправки.
     """
-    if not settings.auto_delete_sent_files:
+    if not settings.auto_delete_sent_files and not await rt.auto_delete_sent_files():
         return
     for pid in post_ids:
         try:
@@ -342,12 +487,17 @@ async def _send_one_post(post: dict[str, Any], channel: dict[str, Any], queue: d
         except Exception as e:
             # «too big for a photo» / PHOTO_INVALID_DIMENSIONS / «can't use
             # file of type Document as Photo» (v0.4.82: фото-документ):
-            # Fallback: отправить как document.
+            # v0.4.83: сначала пробуем скачать файл из Telegram и отправить
+            # НАСТОЯЩИМ photo (с пережатием >10 МБ) — «сжатие больших картинок»;
+            # не вышло (local Bot API недоступен / пережать не удалось) —
+            # fallback на document тем же file_id (как в v0.4.82).
             if file_type == "photo" and _is_photo_fallback_error(e):
                 log.warning(
-                    "Пост #%s: %s — fallback на send_document (file_id)",
+                    "Пост #%s: %s — пробую скачать и отправить как photo",
                     post["id"], type(e).__name__,
                 )
+                if await _send_downloaded_photo_as_photo(post, chat_id, caption):
+                    return
                 await bot.send_document(chat_id=chat_id, document=tg_file_id, caption=caption)
                 log.info("Пост #%s отправлен как document (fallback)", post["id"])
                 return
@@ -709,7 +859,7 @@ async def _deliver_album_with_retries(
     mgid = album_posts[0].get("media_group_id")
     # Отправляем весь альбом одним вызовом
     sent_ids: list[int] = []
-    max_attempts = settings.max_send_attempts
+    max_attempts = await rt.max_send_attempts()
     last_error: str | None = None
     # v0.4.67: неопределённая сетевая ошибка (сообщение могло быть доставлено,
     # ответ потерян) — ровно один осторожный ретрай после паузы, иначе failed.
@@ -767,12 +917,13 @@ async def _deliver_album_with_retries(
                     await notify_send_error(queue_id, queue["name"], album_posts[0]["id"], last_error or "")
                     return
                 uncertain_retry_done = True
+                uncertain_delay = await rt.network_uncertain_retry_delay()
                 log.warning(
                     "Альбом %s: неопределённая сетевая ошибка (сообщение могло быть доставлено, "
                     "ответ потерян): %s. Пауза %.0f сек, единственный осторожный ретрай",
-                    mgid, e, settings.network_uncertain_retry_delay,
+                    mgid, e, uncertain_delay,
                 )
-                await asyncio.sleep(settings.network_uncertain_retry_delay)
+                await asyncio.sleep(uncertain_delay)
                 continue
             # Инкрементим попытки для всех постов альбома
             for p in album_posts:
@@ -800,7 +951,7 @@ async def _deliver_post_with_retries(
     send_post_now (ручная кнопка «Отправить сейчас» в вебе).
     """
     queue_id = queue["id"]
-    max_attempts = settings.max_send_attempts
+    max_attempts = await rt.max_send_attempts()
     last_error: str | None = None
     # v0.4.67: неопределённая сетевая ошибка (см. _deliver_album_with_retries) —
     # один осторожный ретрай после паузы, вторая → failed. Раньше мгновенные
@@ -868,12 +1019,13 @@ async def _deliver_post_with_retries(
                     await notify_send_error(queue_id, queue["name"], post["id"], last_error)
                     return
                 uncertain_retry_done = True
+                uncertain_delay = await rt.network_uncertain_retry_delay()
                 log.warning(
                     "Пост #%s: неопределённая сетевая ошибка (сообщение могло быть доставлено, "
                     "ответ потерян): %s. Пауза %.0f сек, единственный осторожный ретрай",
-                    post["id"], e, settings.network_uncertain_retry_delay,
+                    post["id"], e, uncertain_delay,
                 )
-                await asyncio.sleep(settings.network_uncertain_retry_delay)
+                await asyncio.sleep(uncertain_delay)
                 continue
             attempts_done = await posts_repo.increment_attempt(post["id"])
             log.warning("Ошибка отправки поста #%s (попытка %d/%d): %s", post["id"], attempts_done, max_attempts, e)
@@ -974,7 +1126,7 @@ async def send_post_from_queue(queue_id: int) -> None:
     # Троттлинг (ТЗ §2.5.2 п.3) — защита от 429 при коротком интервале очереди
     now = time.monotonic()
     last = _last_send.get(queue_id, 0.0)
-    wait = settings.send_throttle_seconds - (now - last)
+    wait = (await rt.send_throttle_seconds()) - (now - last)
     if wait > 0:
         await asyncio.sleep(wait)
 
@@ -1066,7 +1218,7 @@ async def send_post_now(post_id: int) -> str:
     # кликах подряд отправки разойдутся на send_throttle_seconds
     now = time.monotonic()
     last = _last_send.get(queue_id, 0.0)
-    wait = settings.send_throttle_seconds - (now - last)
+    wait = (await rt.send_throttle_seconds()) - (now - last)
     if wait > 0:
         await asyncio.sleep(wait)
 

@@ -151,6 +151,9 @@ async def _run_migrations(db: aiosqlite.Connection) -> None:
         # равно времени постановки в очередь и приводит к ложному stale-сбросу
         # долго лежавших в очереди задач сразу после их захвата).
         ("task_queue", "started_at", "ALTER TABLE task_queue ADD COLUMN started_at DATETIME"),
+        # v0.4.83: отложенный ретрай download-задач — задача с next_run_at в
+        # будущем не берётся worker'ом (пауза между попытками скачивания).
+        ("task_queue", "next_run_at", "ALTER TABLE task_queue ADD COLUMN next_run_at DATETIME"),
     ]
     for table, column, ddl in migrations:
         if not await _column_exists(db, table, column):

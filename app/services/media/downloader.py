@@ -163,7 +163,13 @@ async def download_media(
     if extra_headers:
         headers.update(extra_headers)
 
-    timeout = aiohttp.ClientTimeout(total=settings.worker_download_timeout_seconds, connect=15, sock_read=60)
+    # v0.4.83: таймаут берётся из «Настроек» (runtime, меняется в вебе без
+    # перезапуска) — раньше только из .env; при медленных источниках/больших
+    # файлах пользователь увеличивает значение сам.
+    from app.services import runtime_settings as rt
+
+    timeout_sec = await rt.worker_download_timeout_seconds()
+    timeout = aiohttp.ClientTimeout(total=timeout_sec, connect=15, sock_read=max(60, timeout_sec // 2))
     log.info("download_media: post #%s url=%s referer=%s", post_id, url, headers["Referer"])
 
     try:

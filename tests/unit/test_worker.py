@@ -369,15 +369,23 @@ def test_worker_download_retryable_then_requeue(tmp_path, monkeypatch):
 
 
 def test_worker_download_retry_exhausted(tmp_path, monkeypatch):
-    """DownloadError после max_attempts → failed + error."""
+    """DownloadError после max_attempts → failed + error.
+
+    v0.4.83: между попытками теперь пауза (worker_retry_delay_seconds, дефолт 30).
+    В тесте ставим 0 — проверяем чистую цепочку исчерпания попыток; отдельно
+    (test_worker_retry_delay_not_due) проверено, что задача с будущим
+    next_run_at не берётся.
+    """
     from conftest import run_with_db
 
     async def body():
+        from app.repositories import app_settings as app_settings_repo
         from app.repositories import posts as posts_repo
         from app.repositories import task_queue as tq
         from app.worker import process_one_task, reset_worker
 
         reset_worker()
+        await app_settings_repo.set("worker_retry_delay_seconds", "0")
 
         async def fake_download(url, post_id, **kwargs):
             from app.services.media.downloader import DownloadError

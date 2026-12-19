@@ -52,6 +52,10 @@ async def take_next() -> dict[str, Any] | None:
     H6: фиксирует started_at = CURRENT_TIMESTAMP — момент захвата. Stale-проверка
     использует started_at (а не created_at), чтобы долго лежавшая в очереди
     задача не объявлялась stale сразу после захвата.
+
+    v0.4.83: задачи с next_run_at в будущем (отложенный ретрай после сетевой
+    ошибки) не берутся, пока не наступит их время — иначе пауза между
+    попытками скачивания не работала бы (worker хватал задачу мгновенно).
     """
     db = get_db()
     cur = await db.execute(
@@ -59,7 +63,9 @@ async def take_next() -> dict[str, Any] | None:
         UPDATE task_queue
         SET status = 'in_progress', attempts = attempts + 1, started_at = CURRENT_TIMESTAMP
         WHERE id = (
-            SELECT id FROM task_queue WHERE status = 'queued'
+            SELECT id FROM task_queue
+            WHERE status = 'queued'
+              AND (next_run_at IS NULL OR next_run_at <= CURRENT_TIMESTAMP)
             ORDER BY created_at ASC LIMIT 1
         )
         RETURNING *
@@ -96,22 +102,34 @@ async def mark_error(task_id: int, error: str) -> bool:
     return changed
 
 
-async def requeue(task_id: int, reset_attempts: bool = False) -> bool:
+async def requeue(
+    task_id: int, reset_attempts: bool = False, delay_seconds: int = 0
+) -> bool:
     """Вернуть ошибочную задачу обратно в очередь (для ручного retry).
 
     По умолчанию (reset_attempts=False) счётчик attempts НЕ сбрасывается —
     сохраняется видимая «история» количества неудачных попыток (CR-L-R3).
     Если передать reset_attempts=True — счётчик обнулится (полный retry).
+
+    v0.4.83: delay_seconds > 0 — отложенный ретрай (next_run_at в будущем):
+    worker не возьмёт задачу, пока не истечёт пауза. Раньше ретраи шли
+    мгновенно и attempts сгорали за секунды при кратковременном обрыве
+    сети → «Лимит попыток: Timeout при скачивании».
     """
     db = get_db()
+    next_run_expr = (
+        f"datetime('now', '+{int(delay_seconds)} seconds')" if delay_seconds > 0 else "NULL"
+    )
     if reset_attempts:
         cur = await db.execute(
-            "UPDATE task_queue SET status = 'queued', error = NULL, attempts = 0 WHERE id = ?",
+            f"UPDATE task_queue SET status = 'queued', error = NULL, attempts = 0, "
+            f"next_run_at = {next_run_expr} WHERE id = ?",
             (task_id,),
         )
     else:
         cur = await db.execute(
-            "UPDATE task_queue SET status = 'queued', error = NULL WHERE id = ?",
+            f"UPDATE task_queue SET status = 'queued', error = NULL, "
+            f"next_run_at = {next_run_expr} WHERE id = ?",
             (task_id,),
         )
     await db.commit()

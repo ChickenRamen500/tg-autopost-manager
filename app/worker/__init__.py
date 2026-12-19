@@ -41,6 +41,7 @@ from app.repositories import (
 from app.repositories import (
     task_queue as tq,
 )
+from app.services import runtime_settings as rt
 
 log = logging.getLogger("worker")
 
@@ -219,7 +220,8 @@ class Worker:
             self.errors += 1
         except _RetryableTaskError as e:
             # Ретраимая ошибка — проверяем лимит попыток
-            if attempts >= settings.worker_max_attempts:
+            max_attempts = await rt.worker_max_attempts()
+            if attempts >= max_attempts:
                 log.error(
                     "Worker: retryable error, лимит попыток исчерпан (задача #%s, post #%s, attempts=%d): %s",
                     task_id, post_id, attempts, e,
@@ -228,11 +230,15 @@ class Worker:
                 await posts_repo.mark_failed(post_id, f"Лимит попыток: {e}")
                 self.errors += 1
             else:
+                # v0.4.83: отложенный ретрай — раньше задача возвращалась в очередь
+                # мгновенно и все попытки сгорали за секунды при кратковременном
+                # обрыве сети. Пауза берётся из «Настроек» (worker_retry_delay_seconds).
+                delay = await rt.worker_retry_delay_seconds()
                 log.warning(
-                    "Worker: retryable error, requeue (задача #%s, post #%s, attempts=%d/%d): %s",
-                    task_id, post_id, attempts, settings.worker_max_attempts, e,
+                    "Worker: retryable error, requeue через %d сек (задача #%s, post #%s, attempts=%d/%d): %s",
+                    delay, task_id, post_id, attempts, max_attempts, e,
                 )
-                await tq.requeue(task_id)
+                await tq.requeue(task_id, delay_seconds=delay)
                 self.requeued += 1
         except asyncio.CancelledError:
             # Shutdown — задачу НЕ помечаем done/error (она останется in_progress,
@@ -241,7 +247,8 @@ class Worker:
             raise
         except Exception as e:  # noqa: BLE001 — любая неожиданная ошибка = retryable
             # Неизвестная ошибка — трактуем как retryable (безопаснее, чем permanent)
-            if attempts >= settings.worker_max_attempts:
+            max_attempts = await rt.worker_max_attempts()
+            if attempts >= max_attempts:
                 log.exception(
                     "Worker: неожиданная ошибка, лимит попыток (задача #%s, post #%s): %s",
                     task_id, post_id, e,
@@ -250,11 +257,12 @@ class Worker:
                 await posts_repo.mark_failed(post_id, str(e))
                 self.errors += 1
             else:
+                delay = await rt.worker_retry_delay_seconds()
                 log.warning(
-                    "Worker: неожиданная ошибка, requeue (задача #%s, post #%s, attempts=%d): %s",
-                    task_id, post_id, attempts, e,
+                    "Worker: неожиданная ошибка, requeue через %d сек (задача #%s, post #%s, attempts=%d/%d): %s",
+                    delay, task_id, post_id, attempts, max_attempts, e,
                 )
-                await tq.requeue(task_id)
+                await tq.requeue(task_id, delay_seconds=delay)
                 self.requeued += 1
 
     # ------------------------------------------------------------------
@@ -451,7 +459,7 @@ class Worker:
                     dupe_ids = [d["post_id"] for d in dupes[:5]]
                     log.warning(
                         "Worker: пост #%s — визуальный дубликат (pHash=%s, distance≤%d): похожие посты %s",
-                        post_id, phash, settings.phash_max_distance, dupe_ids,
+                        post_id, phash, await rt.phash_max_distance(), dupe_ids,
                     )
                     final_status = "possible_duplicate"
                     # Фидбек «дубликат чего?»: сохраняем ближайший оригинал,
@@ -588,11 +596,11 @@ class Worker:
                 await asyncio.sleep(settings.worker_cleanup_interval_seconds)
                 if not self._running:
                     break
-                reset = await tq.reset_stale_in_progress(settings.worker_stale_timeout_minutes)
+                reset = await tq.reset_stale_in_progress(await rt.worker_stale_timeout_minutes())
                 if reset > 0:
                     log.warning(
                         "Worker cleanup: сброшено %d зависших in_progress задач (stale > %dмин)",
-                        reset, settings.worker_stale_timeout_minutes,
+                        reset, await rt.worker_stale_timeout_minutes(),
                     )
             except asyncio.CancelledError:
                 log.info("Worker cleanup-loop отменён")

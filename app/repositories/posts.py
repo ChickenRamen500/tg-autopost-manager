@@ -452,21 +452,43 @@ async def get_next_pending(queue_id: int, *, shuffle: bool = False) -> dict[str,
     return _row_to_post(row) if row else None
 
 
-async def list_queue_posts(queue_id: int, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+async def list_queue_posts(
+    queue_id: int, status: str | None = None, limit: int = 100, offset: int = 0
+) -> list[dict[str, Any]]:
+    """Посты очереди (created_at DESC) с пагинацией — страница очереди (v0.4.83).
+
+    Раньше лимит 100 без offset: при большом числе постов хвост очереди был
+    недоступен в UI. Теперь LIMIT/OFFSET + count_queue_posts для пагинатора.
+    """
     db = get_db()
     if status:
         cur = await db.execute(
-            "SELECT * FROM posts WHERE queue_id = ? AND status = ? ORDER BY created_at DESC LIMIT ?",
-            (queue_id, status, limit),
+            "SELECT * FROM posts WHERE queue_id = ? AND status = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            (queue_id, status, limit, offset),
         )
     else:
         cur = await db.execute(
-            "SELECT * FROM posts WHERE queue_id = ? ORDER BY created_at DESC LIMIT ?",
-            (queue_id, limit),
+            "SELECT * FROM posts WHERE queue_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            (queue_id, limit, offset),
         )
     rows = await cur.fetchall()
     await cur.close()
     return [_row_to_post(r) for r in rows]
+
+
+async def count_queue_posts(queue_id: int, status: str | None = None) -> int:
+    """Количество постов очереди (для пагинации страницы очереди, v0.4.83)."""
+    db = get_db()
+    if status:
+        cur = await db.execute(
+            "SELECT COUNT(*) FROM posts WHERE queue_id = ? AND status = ?",
+            (queue_id, status),
+        )
+    else:
+        cur = await db.execute("SELECT COUNT(*) FROM posts WHERE queue_id = ?", (queue_id,))
+    row = await cur.fetchone()
+    await cur.close()
+    return int(row[0]) if row else 0
 
 
 async def list_inbox(limit: int = 100) -> list[dict[str, Any]]:
@@ -488,26 +510,65 @@ async def list_inbox(limit: int = 100) -> list[dict[str, Any]]:
     return [_row_to_post(r) for r in rows]
 
 
-async def list_inbox_grouped(limit: int = 100) -> list[dict[str, Any]]:
-    """«Входящие» с группировкой по media_group_id.
+async def list_inbox_grouped(
+    limit: int = 100, offset: int = 0
+) -> tuple[list[dict[str, Any]], int]:
+    """«Входящие» с группировкой по media_group_id + пагинация по ГРУППАМ (v0.4.83).
 
-    Возвращает список «групп» — каждая группа это словарь:
-      {
-        "media_group_id": str | None,  # None для одиночных постов
-        "posts": [post1, post2, ...],  # посты в группе (для одиночного — 1 элемент)
-        "count": int,                  # количество постов
-        "first": post,                 # первый пост (для отображения в UI)
-        "file_type": str,              # тип первого поста
-        "source_type": str,            # источник первого поста
-        "created_at": str,            # created_at первого поста
-      }
+    Возвращает (groups, total_groups). Группа — альбом (один media_group_id)
+    или одиночный пост. Пагинация НЕ разрывает альбом: сначала выбираются
+    «якоря» групп (MIN(id) по ключу COALESCE(media_group_id, 's:'||id)),
+    затем все посты выбранных групп одним запросом.
 
-    Логика:
-    - Посты с одинаковым media_group_id (IS NOT NULL) объединяются в одну группу.
-    - Посты с media_group_id=NULL — каждая своя группа (count=1).
-    - Группы сортируются по created_at DESC.
+    Каждая группа — словарь (структура как раньше):
+      media_group_id / posts / count / first / file_type / source_type / created_at
+
+    Раньше (до v0.4.83): limit=200 без offset — при большом числе входящих
+    хвост списка был недоступен в UI.
     """
-    posts = await list_inbox(limit=limit)
+    db = get_db()
+    # 1. Якоря групп (по одному на группу), свежие сверху, с пагинацией
+    cur = await db.execute(
+        "SELECT COALESCE(media_group_id, 's:' || id) AS gkey, MIN(id) AS anchor_id "
+        "FROM posts WHERE queue_id IS NULL AND status != 'sent' "
+        "GROUP BY gkey ORDER BY anchor_id DESC LIMIT ? OFFSET ?",
+        (limit, offset),
+    )
+    anchor_rows = await cur.fetchall()
+    await cur.close()
+    total_cur = await db.execute(
+        "SELECT COUNT(*) FROM ("
+        "  SELECT COALESCE(media_group_id, 's:' || id) AS gkey "
+        "  FROM posts WHERE queue_id IS NULL AND status != 'sent' GROUP BY gkey"
+        ")"
+    )
+    total_row = await total_cur.fetchone()
+    await total_cur.close()
+    total = int(total_row[0]) if total_row else 0
+    if not anchor_rows:
+        return [], total
+
+    # 2. Все посты выбранных групп: медиа-группы по mgid, одиночные — по id
+    mgids = [r["gkey"] for r in anchor_rows if not r["gkey"].startswith("s:")]
+    single_ids = [r["anchor_id"] for r in anchor_rows if r["gkey"].startswith("s:")]
+    conds: list[str] = []
+    params: list[Any] = []
+    if mgids:
+        conds.append(f"media_group_id IN ({','.join('?' * len(mgids))})")
+        params.extend(mgids)
+    if single_ids:
+        conds.append(f"id IN ({','.join('?' * len(single_ids))})")
+        params.extend(single_ids)
+    cur = await db.execute(
+        f"SELECT * FROM posts WHERE queue_id IS NULL AND status != 'sent' "
+        f"AND ({' OR '.join(conds)}) ORDER BY created_at DESC, id ASC",
+        params,
+    )
+    rows = await cur.fetchall()
+    await cur.close()
+    posts = [_row_to_post(r) for r in rows]
+
+    # 3. Группировка как раньше (порядок групп — по свежести якоря)
     groups: dict[str, dict[str, Any]] = {}
     singles: list[dict[str, Any]] = []
     for p in posts:
@@ -535,10 +596,13 @@ async def list_inbox_grouped(limit: int = 100) -> list[dict[str, Any]]:
                 "source_type": p["source_type"],
                 "created_at": p["created_at"],
             })
-    # Объединяем группы и одиночные, сортируем по created_at DESC
-    all_groups = list(groups.values()) + singles
-    all_groups.sort(key=lambda g: g["created_at"], reverse=True)
-    return all_groups
+    by_gkey: dict[str, dict[str, Any]] = {}
+    for g in list(groups.values()) + singles:
+        gkey = g["media_group_id"] or f"s:{g['first']['id']}"
+        by_gkey[gkey] = g
+    # Порядок страниц — по якорям (anchor DESC = свежие сначала)
+    ordered = [by_gkey[r["gkey"]] for r in anchor_rows if r["gkey"] in by_gkey]
+    return ordered, total
 
 
 async def find_posts_by_media_group_id(media_group_id: str) -> list[dict[str, Any]]:

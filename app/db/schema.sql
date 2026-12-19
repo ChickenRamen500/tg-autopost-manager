@@ -215,6 +215,10 @@ CREATE TABLE IF NOT EXISTS task_queue (
     -- в очереди > stale_timeout до того как worker её взял, объявлялась stale
     -- сразу после захвата и сбрасывалась (race с активной обработкой).
     started_at DATETIME,
+    -- v0.4.83: когда задачу можно брать снова (после requeue с задержкой).
+    -- NULL/прошедшее время — можно сейчас. Без этого ретраи скачивания
+    -- сгорали мгновенно (3 попытки за ~6 сек) при кратковременном обрыве сети.
+    next_run_at DATETIME,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE
 );

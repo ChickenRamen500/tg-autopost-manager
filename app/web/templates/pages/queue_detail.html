@@ -1,10 +1,16 @@
 {% extends "base.html" %}
-{% from "macros.html" import status_badge, file_type_icon, source_icon, source_link, row_preview_attr %}
+{% from "macros.html" import status_badge, file_type_icon, source_icon, source_link, row_preview_attr, pagination_nav %}
 {% from "partials/queue_form.html" import queue_form %}
 
 {% block title %}Очередь «{{ queue.name }}» — TG Media Queue Bot{% endblock %}
 
 {% block content %}
+{% if msg %}
+<div class="alert alert-success alert-dismissible fade show" role="alert">
+    {{ msg }}
+    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Закрыть"></button>
+</div>
+{% endif %}
 <nav aria-label="breadcrumb" class="mb-3">
     <ol class="breadcrumb mb-0">
         <li class="breadcrumb-item"><a href="/queues">Очереди</a></li>
@@ -36,7 +42,7 @@
             </div>
             <div class="col">
                 <div class="text-muted small">Постов всего</div>
-                <div class="fs-4 fw-bold">{{ posts|length }}</div>
+                <div class="fs-4 fw-bold">{{ total }}</div>
             </div>
             <div class="col">
                 <div class="text-muted small">Групп. альбомы</div>
@@ -81,7 +87,7 @@
 
 <div class="card">
     <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-1">
-        <span><i class="bi bi-images"></i> Посты очереди ({{ posts|length }})</span>
+        <span><i class="bi bi-images"></i> Посты очереди ({{ total }}{% if pages > 1 %}, стр. {{ page }} из {{ pages }}{% endif %})</span>
         <span class="small text-muted">Наведите курсор на # / Тип / Источник — миниатюра медиа</span>
     </div>
     <div class="card-body p-0">
@@ -140,6 +146,14 @@
                                     <i class="bi bi-send"></i>
                                 </button>
                             </form>
+                            {% if p.retryable %}
+                            <form method="post" action="/web/posts/{{ p.id }}/retry-download" class="d-inline"
+                                  title="Повторить скачивание (для упавших с «Лимит попыток: Timeout/Сетевая ошибка при скачивании»)">
+                                <button type="submit" class="btn btn-sm btn-outline-warning" title="Повторить загрузку">
+                                    <i class="bi bi-arrow-repeat"></i>
+                                </button>
+                            </form>
+                            {% endif %}
                             <form method="post" action="/web/posts/{{ p.id }}/assign/0" class="d-inline" data-confirm="Переместить пост #{{ p.id }} во Входящие?">
                                 <button type="submit" class="btn btn-sm btn-outline-secondary" title="Во Входящие">
                                     <i class="bi bi-inbox"></i>
@@ -164,4 +178,5 @@
         {% endif %}
     </div>
 </div>
+{{ pagination_nav(page, pages, "/queues/" ~ queue.id, "") }}
 {% endblock %}

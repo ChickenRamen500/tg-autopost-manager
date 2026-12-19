@@ -147,6 +147,12 @@ async def check_visual_duplicate(phash: str, exclude_post_id: int | None = None)
     """
     if not settings.phash_enabled:
         return []
+    # v0.4.83: runtime-переключатель из «Настроек» (DB > .env) — выключение
+    # pHash на лету, без перезапуска контейнера.
+    from app.services import runtime_settings as rt
+
+    if not await rt.phash_enabled():
+        return []
     from app.repositories import duplicates as dup_repo
 
     results: dict[int, dict[str, Any]] = {}
@@ -160,7 +166,9 @@ async def check_visual_duplicate(phash: str, exclude_post_id: int | None = None)
         results[pid] = {"post_id": pid, "hash_value": phash, "distance": 0}
 
     # 2. Ближние (distance 1..max) — find_phash_near
-    near = await dup_repo.find_phash_near(phash, max_distance=settings.phash_max_distance)
+    # v0.4.83: порог берётся из «Настроек» (runtime; при отсутствии значения
+    # в БД — тот же .env-дефолт, что и раньше, поэтому патчи тестов работают).
+    near = await dup_repo.find_phash_near(phash, max_distance=await rt.phash_max_distance())
     for d in near:
         pid = d["post_id"]
         if exclude_post_id is not None and pid == exclude_post_id:
@@ -183,6 +191,10 @@ async def compute_and_store_phash(post_id: int, file_path: str, file_type: str |
     file_type — необязательный, для логирования.
     """
     if not settings.phash_enabled:
+        return None
+    from app.services import runtime_settings as rt
+
+    if not await rt.phash_enabled():
         return None
     phash = compute_phash(file_path)
     if phash is None:

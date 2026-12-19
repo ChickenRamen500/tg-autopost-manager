@@ -249,7 +249,12 @@ async def _check_phash_duplicate(message: Message, post_id: int, media: dict[str
     try:
         from app.config.settings import settings
 
+        # v0.4.83: переключатель и порог — из «Настроек» (runtime, DB > .env).
+        from app.services import runtime_settings as rt
+
         if not settings.phash_enabled or not settings.phash_check_on_receive:
+            return []
+        if not await rt.phash_enabled():
             return []
 
         # Thumbnail — самый маленький размер (быстро скачать, pHash устойчив к ресайзу)
@@ -322,7 +327,7 @@ async def _check_phash_duplicate(message: Message, post_id: int, media: dict[str
             await posts_repo.update_status(post_id, "possible_duplicate")
             logger.warning(
                 "Пост #%s: визуальный дубликат (pHash=%s, distance≤%d): похожие %s",
-                post_id, phash, settings.phash_max_distance,
+                post_id, phash, await rt.phash_max_distance(),
                 [d["post_id"] for d in dupes[:5]],
             )
         return dupes

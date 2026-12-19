@@ -13,10 +13,13 @@ POST-actions (возвращают redirect на referer):
   /web/posts/{id}/assign/{queue_id}      — назначить пост в очередь
   /web/posts/{id}/delete                 — удалить пост
   /web/posts/{id}/status                 — изменить статус (form: status)
+  /web/posts/{id}/retry-download         — повторная загрузка поста (v0.4.83)
+  /web/group/{mgid}/retry-download       — повторная загрузка альбома (v0.4.83)
   /web/inbox/bulk-assign                 — массово назначить выбранные посты/группы
                                            (form: targets[] = "post:<id>"|"<group>",
                                             queue_id; 0 → Входящие)
   /web/inbox/bulk-delete                 — массово удалить выбранные (form: targets[])
+  /web/inbox/bulk-retry                  — массовая повторная загрузка (v0.4.83)
   /web/queues/create                     — создать очередь (Task 8)
   /web/queues/{id}/edit                   — обновить очередь (Task 8)
   /web/queues/{id}/toggle                — вкл/выкл очередь
@@ -26,6 +29,8 @@ POST-actions (возвращают redirect на referer):
   /web/channels/create                   — создать канал (Task 8)
   /web/channels/{id}/edit                — обновить канал (Task 8)
   /web/channels/{id}/delete              — удалить канал (Task 8)
+  /web/settings/save                     — сохранить настройки (v0.4.83: расширенный
+                                           набор, страница /settings)
 
 JSON endpoints файлового браузера (local_files):
   GET  /web/local_files/list             — список файлов/папок (+флаг sent)
@@ -87,6 +92,21 @@ def _redirect_back(request: Request) -> RedirectResponse:
     return RedirectResponse(url=back, status_code=303)
 
 
+def _redirect_back_msg(request: Request, msg: str) -> RedirectResponse:
+    """Возврат на referer с флеш-сообщением (?msg=…) — страница покажет алерт.
+
+    v0.4.83: для кнопок «повторить загрузку» — пользователь должен видеть
+    результат (поставлено в очередь / уже в очереди / пропущено).
+    Корректно добавляет параметр к существующему query-string'у referer'а
+    (например, ?page=3 сохраняется).
+    """
+    back = request.headers.get("referer", "/")
+    if not back:
+        back = "/"
+    sep = "&" if "?" in back else "?"
+    return RedirectResponse(url=f"{back}{sep}msg={_qs(msg)}", status_code=303)
+
+
 def _checkbox(value: str | None) -> bool:
     """HTML checkbox отправляет 'on' если отмечен, и отсутствует если нет.
 
@@ -135,8 +155,6 @@ async def _reload_scheduler_safe() -> None:
 @router.get("/")
 async def page_dashboard(request: Request, _user: str = Depends(verify_web_user)) -> Any:
     """Dashboard: статистика постов, очереди, worker, последние входящие."""
-    from app.repositories import app_settings as app_settings_repo
-
     counts = {s: await posts_repo.count_by_status(s) for s in POST_STATUSES}
     total_posts = await posts_repo.total_count()
 
@@ -174,9 +192,7 @@ async def page_dashboard(request: Request, _user: str = Depends(verify_web_user)
         "inbox": inbox,
         "worker_stats": worker_stats,
         "worker_running": worker_running,
-        # Настройки (v0.4.69): автоперезапуск контейнера + вопрос про видео в ЛС
-        "settings_restart_hours": await app_settings_repo.get("restart_interval_hours", "0"),
-        "settings_ask_video_dm": (await app_settings_repo.get("ask_video_processing_dm", "1")) != "0",
+        # v0.4.83: настройки переехали на отдельную вкладку «Настройки» (/settings)
     }
     return templates.TemplateResponse(request, "pages/dashboard.html", ctx)
 
@@ -203,14 +219,28 @@ async def page_queues(request: Request, _user: str = Depends(verify_web_user)) -
 async def page_queue_detail(
     queue_id: int,
     request: Request,
+    page: int = 1,
     _user: str = Depends(verify_web_user),
 ) -> Any:
-    """Детали одной очереди + её посты (limit 100) + форма редактирования."""
+    """Детали одной очереди + её посты с пагинацией (v0.4.83) + форма редактирования.
+
+    Раньше лимит 100 постов без пагинации — при большом числе постов хвост
+    очереди был недоступен. Теперь по 50 на страницу + пагинатор.
+    """
     q = await queues_repo.get_queue(queue_id)
     if q is None:
         raise HTTPException(status_code=404, detail=f"Очередь #{queue_id} не найдена")
-    posts = await posts_repo.list_queue_posts(queue_id, limit=100)
+    PAGE_SIZE = 50
+    total = await posts_repo.count_queue_posts(queue_id)
+    pages = max(1, math.ceil(total / PAGE_SIZE))
+    page = max(1, min(page, pages))
+    posts = await posts_repo.list_queue_posts(
+        queue_id, limit=PAGE_SIZE, offset=(page - 1) * PAGE_SIZE
+    )
     await _attach_duplicate_refs(posts)  # ссылки «похож на #N» для дубликатов
+    # v0.4.83: флаг «можно перекачать» для кнопки ⟳ (нет файла + HTTP-ссылка)
+    for p in posts:
+        p["retryable"] = _is_retryable(p)
     # v0.4.79: hover-превью постов — как во Входящих/Архиве/Постах
     # (data-preview → панель с миниатюрой при наведении на # / Тип / Источник).
     for p in posts:
@@ -224,6 +254,11 @@ async def page_queue_detail(
         "posts": posts,
         "pending_count": pending,
         "channels": channels,
+        "total": total,
+        "page": page,
+        "pages": pages,
+        "page_size": PAGE_SIZE,
+        "msg": request.query_params.get("msg", ""),
     }
     return templates.TemplateResponse(request, "pages/queue_detail.html", ctx)
 
@@ -259,6 +294,14 @@ def _preview_entry(post: dict[str, Any]) -> dict[str, Any] | None:
     if src.startswith("http") and _MEDIA_URL_RE.search(src):
         return {"url": f"/web/posts/{pid}/preview", "video": bool(_VIDEO_URL_RE.search(src))}
     return None
+
+
+def _is_retryable(post: dict[str, Any]) -> bool:
+    """Пост можно перекачать: файла нет на диске, но есть HTTP source_url (v0.4.83)."""
+    return (
+        not post.get("file_path")
+        and bool((post.get("source_url") or "").strip().startswith("http"))
+    )
 
 
 def _duplicate_ref_url(ref: dict[str, Any]) -> str:
@@ -332,19 +375,40 @@ async def web_post_preview(
 
 
 @router.get("/inbox")
-async def page_inbox(request: Request, _user: str = Depends(verify_web_user)) -> Any:
-    """Входящие посты (queue_id IS NULL) + выбор очереди для назначения.
+async def page_inbox(
+    request: Request,
+    page: int = 1,
+    _user: str = Depends(verify_web_user),
+) -> Any:
+    """Входящие посты (queue_id IS NULL) с пагинацией (v0.4.83) + выбор очереди.
 
     Посты с одинаковым media_group_id группируются в одну строку с указанием
     количества картинок (например «4 фото»). При назначении такой группы
     в очередь — назначаются ВСЕ посты группы одновременно.
     Для каждой строки формируется data-preview (до 4 медиа) — hover-миниатюра.
+
+    Пагинация по ГРУППАМ (альбом не разрывается между страницами).
+    Раньше лимит 200 без пагинации — хвост списка был недоступен.
     """
-    groups = await posts_repo.list_inbox_grouped(limit=200)
+    PAGE_SIZE = 50
+    groups, total = await posts_repo.list_inbox_grouped(
+        limit=PAGE_SIZE, offset=(max(1, page) - 1) * PAGE_SIZE
+    )
+    pages = max(1, math.ceil(total / PAGE_SIZE))
+    clamped = max(1, min(page, pages))
+    if clamped != page:
+        # страница клампилась (например, ?page=99) — перечитываем данные
+        groups, _ = await posts_repo.list_inbox_grouped(
+            limit=PAGE_SIZE, offset=(clamped - 1) * PAGE_SIZE
+        )
+    page = clamped
     queues = await queues_repo.list_queues(active_only=False)
     # Фидбек «дубликат чего?»: ссылка на пост-оригинал для возможных дубликатов.
     await _attach_duplicate_refs([g["first"] for g in groups])
     for g in groups:
+        # v0.4.83: кнопка ⟳ «повторить загрузку» — если хоть один пост группы
+        # можно перекачать (нет файла + HTTP-ссылка)
+        g["retryable"] = any(_is_retryable(p) for p in g["posts"])
         previews: list[dict[str, Any]] = []
         for p in g["posts"]:
             entry = _preview_entry(p)
@@ -358,6 +422,11 @@ async def page_inbox(request: Request, _user: str = Depends(verify_web_user)) ->
         "active_page": "inbox",
         "groups": groups,
         "queues": queues,
+        "total": total,
+        "page": page,
+        "pages": pages,
+        "page_size": PAGE_SIZE,
+        "msg": request.query_params.get("msg", ""),
     }
     return templates.TemplateResponse(request, "pages/inbox.html", ctx)
 
@@ -426,6 +495,7 @@ async def page_posts(
     for p in posts:
         p["queue_obj"] = queues_by_id.get(p["queue_id"]) if p["queue_id"] else None
         p["preview"] = _preview_entry(p)
+        p["retryable"] = _is_retryable(p)  # v0.4.83: кнопка ⟳ перекачки
 
     ctx = {
         "request": request,
@@ -1467,6 +1537,121 @@ async def action_send_post_now(
     return _redirect_back(request)
 
 
+# --- Повторная загрузка (v0.4.83) ---------------------------------------------
+#
+# Репорт: «нужно везде добавить кнопки "повторить загрузку", чтобы попытаться
+# скачать снова посты с ошибками "Лимит попыток: Timeout при скачивании" /
+# "Лимит попыток: Сетевая ошибка при скачивании"».
+#
+# Механика: для поста без файла на диске (file_path IS NULL) с HTTP source_url
+# создаётся новая download-задача в task_queue (attempts с нуля), статус поста
+# сбрасывается в new, last_error очищается. Worker скачает файл → pending.
+# Дубли задач защищены (has_queued_task).
+
+
+async def _retry_download_posts(posts: list[dict[str, Any]]) -> tuple[int, int, int]:
+    """Ставит download-задачи для пригодных постов.
+
+    Пригоден пост: нет file_path + source_url начинается с http + нет уже
+    стоящей download-задачи. Возвращает (поставлено, уже_в_очереди, пропущено).
+    """
+    requeued = 0
+    already = 0
+    skipped = 0
+    for p in posts:
+        if not p:
+            continue
+        pid = p["id"]
+        if p.get("file_path"):
+            skipped += 1  # файл уже на диске — перекачивать нечего
+            continue
+        src = (p.get("source_url") or "").strip()
+        if not src.startswith("http"):
+            skipped += 1  # перекачать нельзя (нет HTTP-ссылки)
+            continue
+        if await tq_repo.has_queued_task(pid, "download"):
+            already += 1
+            continue
+        await tq_repo.enqueue(pid, "download")
+        # Статус → new (ждёт скачивания), ошибка очищается — визуальный фидбек
+        await posts_repo.update_status(pid, "new", error=None)
+        requeued += 1
+    return requeued, already, skipped
+
+
+def _retry_msg(requeued: int, already: int, skipped: int) -> str:
+    parts = [f"повторная загрузка поставлена: {requeued}"]
+    if already:
+        parts.append(f"уже в очереди: {already}")
+    if skipped:
+        parts.append(f"пропущено (файл есть или нет ссылки): {skipped}")
+    return "; ".join(parts) + ". Worker скачает файлы (стр. «Входящие» → статус «Новый»)"
+
+
+@router.post("/web/posts/{post_id}/retry-download")
+async def action_retry_download_post(
+    post_id: int,
+    request: Request,
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """Повторная загрузка одного поста (кнопка ⟳ на страницах постов)."""
+    post = await posts_repo.get_post(post_id)
+    if post is None:
+        raise HTTPException(status_code=404, detail=f"Пост #{post_id} не найден")
+    requeued, already, skipped = await _retry_download_posts([post])
+    log.info(
+        "web: повторная загрузка поста #%s (user=%s): поставлено=%d уже_в_очереди=%d пропущено=%d",
+        post_id, _user, requeued, already, skipped,
+    )
+    return _redirect_back_msg(request, _retry_msg(requeued, already, skipped))
+
+
+@router.post("/web/group/{media_group_id}/retry-download")
+async def action_retry_download_group(
+    media_group_id: str,
+    request: Request,
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """Повторная загрузка всех постов альбома (кнопка ⟳ на строке группы)."""
+    group_posts = await posts_repo.find_posts_by_media_group_id(media_group_id)
+    if not group_posts:
+        raise HTTPException(status_code=404, detail=f"Группа {media_group_id} не найдена")
+    requeued, already, skipped = await _retry_download_posts(group_posts)
+    log.info(
+        "web: повторная загрузка группы %s (%d постов, user=%s): поставлено=%d уже_в_очереди=%d пропущено=%d",
+        media_group_id, len(group_posts), _user, requeued, already, skipped,
+    )
+    return _redirect_back_msg(request, _retry_msg(requeued, already, skipped))
+
+
+@router.post("/web/inbox/bulk-retry")
+async def action_inbox_bulk_retry(
+    request: Request,
+    targets: list[str] = Form(...),
+    _user: str = Depends(verify_web_user),
+) -> RedirectResponse:
+    """Массовая повторная загрузка выбранных постов/альбомов (v0.4.83).
+
+    targets[] = "post:<id>" | "group:<media_group_id>" — как у bulk-assign.
+    """
+    post_ids, group_ids = _parse_bulk_targets(targets)
+    posts: list[dict[str, Any]] = []
+    for pid in post_ids:
+        p = await posts_repo.get_post(pid)
+        if p:
+            posts.append(p)
+    for mgid in group_ids:
+        posts.extend(await posts_repo.find_posts_by_media_group_id(mgid))
+    if not posts:
+        return _redirect_back_msg(request, "Не выбрано постов для повторной загрузки")
+    requeued, already, skipped = await _retry_download_posts(posts)
+    log.info(
+        "web: массовая повторная загрузка (%d постов, user=%s): поставлено=%d уже_в_очереди=%d пропущено=%d",
+        len(posts), _user, requeued, already, skipped,
+    )
+    return _redirect_back_msg(request, _retry_msg(requeued, already, skipped))
+
+
 @router.post("/web/group/{media_group_id}/delete")
 async def action_delete_group(
     media_group_id: str,
@@ -2443,33 +2628,136 @@ async def web_processing_unmark(
 
 
 # ---------------------------------------------------------------------------
-# Настройки приложения (v0.4.69): автоперезапуск контейнера, вопрос про
-# обработку видео в ЛС. app_settings key-value.
+# Настройки приложения (v0.4.69 → v0.4.83): отдельная вкладка в меню.
+# v0.4.69: автоперезапуск контейнера + вопрос про обработку видео в ЛС.
+# v0.4.83: вынесены с дашборда на отдельную страницу /settings, добавлены
+# таймауты/лимиты попыток скачивания и отправки, пороги pHash, автоочистка
+# файлов — значения хранятся в app_settings (БД), читаются через
+# services/runtime_settings (DB > .env), применяются без перезапуска.
 # ---------------------------------------------------------------------------
+
+
+def _setting_int(raw: str | None, default: int, lo: int, hi: int) -> int:
+    """int из формы с клампингом; пусто/мусор → default."""
+    try:
+        v = int(float(str(raw or "").strip()))
+    except (ValueError, TypeError):
+        return default
+    return max(lo, min(v, hi))
+
+
+def _setting_float(raw: str | None, default: float, lo: float, hi: float) -> float:
+    """float из формы с клампингом (дробные секунды); пусто/мусор → default."""
+    try:
+        v = float(str(raw or "").strip())
+    except (ValueError, TypeError):
+        return default
+    return max(lo, min(round(v, 2), hi))
+
+
+@router.get("/settings")
+async def page_settings(request: Request, _user: str = Depends(verify_web_user)) -> Any:
+    """Страница настроек (v0.4.83): текущие значения (DB > .env) + объяснения."""
+    from app.config.settings import settings as env_settings
+    from app.repositories import app_settings as app_settings_repo
+    from app.services import runtime_settings as rt
+
+    ctx = {
+        "request": request,
+        "active_page": "settings",
+        "msg": request.query_params.get("msg", ""),
+        # --- Скачивание (worker) ---
+        "s_download_timeout": await rt.worker_download_timeout_seconds(),
+        "s_download_attempts": await rt.worker_max_attempts(),
+        "s_retry_delay": await rt.worker_retry_delay_seconds(),
+        "s_stale_timeout": await rt.worker_stale_timeout_minutes(),
+        # --- Отправка (scheduler) ---
+        "s_send_attempts": await rt.max_send_attempts(),
+        "s_send_throttle": await rt.send_throttle_seconds(),
+        "s_uncertain_delay": await rt.network_uncertain_retry_delay(),
+        "s_notify_threshold": await app_settings_repo.get_notify_threshold(),
+        # --- Дубликаты ---
+        "s_phash_enabled": await rt.phash_enabled(),
+        "s_phash_distance": await rt.phash_max_distance(),
+        # --- Приём / файлы / служебное ---
+        "s_ask_video_dm": await rt.ask_video_processing_dm(),
+        "s_auto_delete_files": await rt.auto_delete_sent_files(),
+        "s_restart_hours": await app_settings_repo.get("restart_interval_hours", "0"),
+        # .env-дефолты — подсказки «что было изначально»
+        "env_download_timeout": env_settings.worker_download_timeout_seconds,
+        "env_download_attempts": env_settings.worker_max_attempts,
+        "env_send_attempts": env_settings.max_send_attempts,
+        "env_send_throttle": env_settings.send_throttle_seconds,
+        "env_phash_distance": env_settings.phash_max_distance,
+    }
+    return templates.TemplateResponse(request, "pages/settings.html", ctx)
 
 
 @router.post("/web/settings/save")
 async def web_settings_save(
     request: Request,
-    restart_interval_hours: str = Form("0"),
+    # Скачивание
+    download_timeout: str = Form(""),
+    download_attempts: str = Form(""),
+    retry_delay: str = Form(""),
+    stale_timeout: str = Form(""),
+    # Отправка
+    send_attempts: str = Form(""),
+    send_throttle: str = Form(""),
+    uncertain_delay: str = Form(""),
+    notify_threshold: str = Form(""),
+    # Дубликаты
+    phash_enabled: str | None = Form(None),
+    phash_distance: str = Form(""),
+    # Приём / файлы / служебное
     ask_video_processing_dm: str | None = Form(None),
+    auto_delete_sent_files: str | None = Form(None),
+    restart_interval_hours: str = Form("0"),
     _user: str = Depends(verify_web_user),
 ) -> RedirectResponse:
+    """Сохранение настроек (v0.4.83): app_settings key-value, применение сразу.
+
+    Все числовые значения клампятся в границы (см. runtime_settings) —
+    кривой ввод не ломает отправку/скачивание. Пустое поле = значение
+    по умолчанию из .env (для числовых полей формы всегда заполнены
+    текущим значением, пусто бывает только при ручном POST).
+    """
     from app.repositories import app_settings as app_settings_repo
 
+    async def _set(key: str, value: str) -> None:
+        await app_settings_repo.set(key, value)
+
+    # --- Скачивание ---
+    await _set("worker_download_timeout_seconds", str(_setting_int(download_timeout, 120, 5, 3600)))
+    await _set("worker_max_attempts", str(_setting_int(download_attempts, 3, 1, 10)))
+    await _set("worker_retry_delay_seconds", str(_setting_int(retry_delay, 30, 0, 3600)))
+    await _set("worker_stale_timeout_minutes", str(_setting_int(stale_timeout, 30, 1, 1440)))
+    # --- Отправка ---
+    await _set("max_send_attempts", str(_setting_int(send_attempts, 3, 1, 10)))
+    await _set("send_throttle_seconds", str(_setting_float(send_throttle, 1.1, 0.3, 120.0)))
+    await _set("network_uncertain_retry_delay", str(_setting_float(uncertain_delay, 30.0, 1.0, 600.0)))
+    await app_settings_repo.set_notify_threshold(_setting_int(notify_threshold, 5, 0, 1000))
+    # --- Дубликаты ---
+    await _set("phash_enabled", "1" if _checkbox(phash_enabled) else "0")
+    await _set("phash_max_distance", str(_setting_int(phash_distance, 5, 0, 32)))
+    # --- Приём / файлы / служебное ---
+    await _set("ask_video_processing_dm", "1" if _checkbox(ask_video_processing_dm) else "0")
+    await _set("auto_delete_sent_files", "1" if _checkbox(auto_delete_sent_files) else "0")
     try:
         hours = max(0, min(int(float(str(restart_interval_hours).strip() or "0")), 168))
     except (ValueError, TypeError):
         hours = 0
-    await app_settings_repo.set("restart_interval_hours", str(hours))
-    await app_settings_repo.set(
-        "ask_video_processing_dm", "1" if _checkbox(ask_video_processing_dm) else "0"
+    await _set("restart_interval_hours", str(hours))
+
+    log.info("web: настройки сохранены (user=%s): timeout=%s d_attempts=%s delay=%s, "
+             "s_attempts=%s throttle=%s phash=%s/%s auto_del=%s",
+             _user, download_timeout, download_attempts, retry_delay,
+             send_attempts, send_throttle, _checkbox(phash_enabled), phash_distance,
+             _checkbox(auto_delete_sent_files))
+    return RedirectResponse(
+        url="/settings?msg=" + _qs("Настройки сохранены — применяются сразу, без перезапуска"),
+        status_code=303,
     )
-    log.info(
-        "web: настройки сохранены: restart_interval_hours=%s ask_video_processing_dm=%s (user=%s)",
-        hours, _checkbox(ask_video_processing_dm), _user,
-    )
-    return _redirect_back(request)
 
 
 # ---------------------------------------------------------------------------

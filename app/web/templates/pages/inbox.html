@@ -1,19 +1,27 @@
 {% extends "base.html" %}
-{% from "macros.html" import status_badge, file_type_icon, source_icon, source_link %}
+{% from "macros.html" import status_badge, file_type_icon, source_icon, source_link, pagination_nav %}
 
 {% block title %}Входящие — TG Media Queue Bot{% endblock %}
 
 {% block content %}
 <div class="d-flex justify-content-between align-items-center mb-3">
     <h1 class="h3 mb-0"><i class="bi bi-inbox"></i> Входящие</h1>
-    <span class="badge bg-secondary">{{ groups|length }} шт.</span>
+    <span class="badge bg-secondary">{{ total }} шт.</span>
 </div>
+
+{% if msg %}
+<div class="alert alert-success alert-dismissible fade show" role="alert">
+    {{ msg }}
+    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Закрыть"></button>
+</div>
+{% endif %}
 
 <p class="text-muted small">
     Посты без очереди (queue_id = NULL). Посты с одинаковым media_group_id
     объединены в альбом — при назначении в очередь отправляются все картинки альбома.
     Наведите курсор на колонки # / Тип / Источник, чтобы увидеть миниатюру медиа
     (только там — чтобы миниатюра не закрывала кнопки и списки очередей).
+    {% if pages > 1 %}Всего групп: {{ total }}, страница {{ page }} из {{ pages }}.{% endif %}
 </p>
 
 {% if groups %}
@@ -42,6 +50,13 @@
                 <div id="bulk-delete-targets" class="d-none"></div>
                 <button type="submit" class="btn btn-sm btn-outline-danger">
                     <i class="bi bi-trash"></i> Удалить
+                </button>
+            </form>
+            <form id="bulk-retry-form" method="post" action="/web/inbox/bulk-retry" class="m-0">
+                <div id="bulk-retry-targets" class="d-none"></div>
+                <button type="submit" class="btn btn-sm btn-outline-warning"
+                        title="Поставить выбранные посты на повторное скачивание (для упавших с «Лимит попыток: …»)">
+                    <i class="bi bi-arrow-repeat"></i> Повторить загрузку
                 </button>
             </form>
             <button type="button" id="bulk-clear" class="btn btn-sm btn-outline-secondary">
@@ -169,6 +184,23 @@
                                     </button>
                                 </form>
                                 {% endif %}
+                                {% if g.retryable %}
+                                {% if g.media_group_id %}
+                                <form method="post" action="/web/group/{{ g.media_group_id }}/retry-download" class="d-inline"
+                                      title="Повторить скачивание всех постов альбома (для упавших с «Лимит попыток: Timeout/Сетевая ошибка при скачивании»)">
+                                    <button type="submit" class="btn btn-sm btn-outline-warning" title="Повторить загрузку альбома">
+                                        <i class="bi bi-arrow-repeat"></i>
+                                    </button>
+                                </form>
+                                {% else %}
+                                <form method="post" action="/web/posts/{{ p.id }}/retry-download" class="d-inline"
+                                      title="Повторить скачивание (для упавших с «Лимит попыток: Timeout/Сетевая ошибка при скачивании»)">
+                                    <button type="submit" class="btn btn-sm btn-outline-warning" title="Повторить загрузку">
+                                        <i class="bi bi-arrow-repeat"></i>
+                                    </button>
+                                </form>
+                                {% endif %}
+                                {% endif %}
                             </div>
                         </td>
                     </tr>
@@ -178,6 +210,7 @@
         </div>
     </div>
 </div>
+{{ pagination_nav(page, pages, "/inbox", "") }}
 {% else %}
 <div class="card">
     <div class="card-body p-5 text-center text-muted">
@@ -274,6 +307,16 @@
             }
             if (!window.confirm("Удалить выбранные посты (" + n + ")? Действие необратимо.")) {
                 ev.preventDefault();
+            }
+        });
+    }
+
+    var retryForm = document.getElementById("bulk-retry-form");
+    if (retryForm) {
+        retryForm.addEventListener("submit", function (ev) {
+            if (!fillTargets("bulk-retry-targets")) {
+                ev.preventDefault();
+                window.alert("Сначала отметьте посты чекбоксами.");
             }
         });
     }
