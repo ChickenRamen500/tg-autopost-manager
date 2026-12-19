@@ -180,13 +180,23 @@ async def ingest_archive(post_id: int) -> None:
 
     Видео «нужна обработка» (не processed/skipped) НЕ архивируется:
     в архив уйдёт обработанная версия после завершения обработки
-    (или оригинал, если пользователь выберет «без обработки»)."""
+    (или оригинал, если пользователь выберет «без обработки»).
+
+    v0.4.81: медиа из ЛС и форварды из каналов НЕ скачиваются при приёме
+    (стратегия file_id: file_path=None, но есть tg_file_id) — архивируем
+    по file_id, как было до v0.4.72. Guard «только file_path» молча
+    пропускал такие посты: пересланные в личку посты вообще никогда
+    не попадали в служебный канал (scheduler отправляет их по file_id,
+    file_path не появляется).
+    """
     try:
         from app.repositories import posts as posts_repo
 
         post = await posts_repo.get_post(post_id)
-        if not post or not post.get("file_path"):
+        if not post:
             return
+        if not post.get("file_path") and not post.get("tg_file_id"):
+            return  # нет ни файла на диске, ни file_id — архивировать нечем
         if awaiting_processing(post):
             log.info(
                 "Пост #%s: не архивирую на ингесте — видео ждёт обработки "
@@ -212,13 +222,18 @@ async def archive_post_after_processing(post_id: int) -> None:
     Одиночный пост — archive_post сразу; альбом — debounce-таймер, который
     соберёт всю группу (guard пропустит, пока хотя бы один пост ждёт обработки).
     Обработанный пост архивируется по file_path (не по tg_file_id оригинала).
+
+    v0.4.81: как и ingest_archive — пост с tg_file_id без file_path
+    (ответ «Нет» / авто-«Нет» для медиа из ЛС) архивируется по file_id.
     """
     try:
         from app.repositories import posts as posts_repo
 
         post = await posts_repo.get_post(post_id)
-        if not post or not post.get("file_path"):
+        if not post:
             return
+        if not post.get("file_path") and not post.get("tg_file_id"):
+            return  # нет ни файла на диске, ни file_id — архивировать нечем
         if awaiting_processing(post):
             return  # на всякий случай: обрабатывается повторно — не архивируем
         mgid = post.get("media_group_id")
@@ -347,9 +362,14 @@ async def _do_album_archive_check(media_group_id: str) -> None:
         if not group_posts:
             return
 
-        # Проверяем: все ли посты имеют file_path (скачаны/загружены)?
-        ready = [p for p in group_posts if p.get("file_path")]
-        not_ready = [p for p in group_posts if not p.get("file_path")]
+        # Проверяем: все ли посты готовы (скачаны ИЛИ имеют tg_file_id)?
+        # v0.4.81: пост с tg_file_id готов и без file_path — медиа из ЛС/
+        # форвардов не скачивается при приёме, архив уходит по file_id.
+        def _ready(p: dict) -> bool:
+            return bool(p.get("file_path") or p.get("tg_file_id"))
+
+        ready = [p for p in group_posts if _ready(p)]
+        not_ready = [p for p in group_posts if not _ready(p)]
 
         if not_ready:
             log.info(
