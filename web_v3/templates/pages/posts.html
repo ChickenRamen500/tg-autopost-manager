@@ -38,7 +38,7 @@
                     <td colspan="6"><strong>{{ section.label }}</strong></td>
                 </tr>
                 {% endif %}
-                {% for p in section.items %}
+                {% for p in section['items'] %}
                 <tr id="post-{{ p.id }}">
                     <td>#{{ p.id }}</td>
                     <td>{{ p.file_type }}</td>

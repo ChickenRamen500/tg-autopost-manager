@@ -15,6 +15,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from web_v3 import queries
 from web_v3.core import (
     attach_duplicate_refs,
     close_db,
@@ -66,9 +67,9 @@ async def page_dashboard(request: Request, _user: str = Depends(verify_user)) ->
             request, "pages/dashboard.html",
             _ctx(request, db_ok=False, stats=None, queues=[], channels=[]),
         )
-    from app.repositories import posts, queues, channels as channels_repo
-    stats = await posts.get_dashboard_stats()
-    q_list = await queues.list_queues()
+    from app.repositories import channels as channels_repo
+    stats = await queries.dashboard_stats()
+    q_list = await queries.queues_with_counts()
     ch_list = await channels_repo.list_channels()
     return templates.TemplateResponse(
         request, "pages/dashboard.html",
@@ -84,10 +85,14 @@ async def page_queues(request: Request, tab: str = "queues", _user: str = Depend
     db_ok = await ensure_db()
     if not db_ok:
         return templates.TemplateResponse(request, "pages/queues.html", _ctx(request, db_ok=False, tab=tab, queues=[], channels=[], rules=[]))
-    from app.repositories import queues as queues_repo, channels as channels_repo, routing as routing_repo
-    q_list = await queues_repo.list_queues()
+    from app.repositories import channels as channels_repo, routing as routing_repo
+    q_list = await queries.queues_with_counts()
     ch_list = await channels_repo.list_channels() if tab == "channels" else []
     r_list = await routing_repo.list_rules() if tab == "routing" else []
+    queues_by_id = {q["id"]: q for q in q_list}
+    for r in r_list:
+        q = queues_by_id.get(r.get("target_queue_id"))
+        r["queue_name"] = q["name"] if q else f"Очередь #{r.get('target_queue_id')}"
     return templates.TemplateResponse(
         request, "pages/queues.html",
         _ctx(request, db_ok=True, tab=tab, queues=q_list, channels=ch_list, rules=r_list),
@@ -121,24 +126,24 @@ async def page_posts(
         groups, total = await posts_repo.list_inbox_grouped(50, (page - 1) * 50, statuses=statuses or None, group_by=group or None, group_filter=group_filter or None, sort_dir=dir)
         sections = sections_groups(groups, group, queues_by_id)
     elif scope == "sent":
-        posts, total = await posts_repo.list_posts(50, (page - 1) * 50, queue_id=None, statuses=["sent"], group_by=group or None, group_filter=group_filter or None, sort_dir=dir)
+        posts, total = await queries.list_posts(50, (page - 1) * 50, queue_id=None, statuses=["sent"], group_by=group or None, group_filter=group_filter or None, sort_dir=dir)
         await attach_duplicate_refs(posts)
         for p in posts:
             decorate_post(p, queues_by_id)
         sections = sections_flat(posts, group, queues_by_id)
     elif scope == "errors":
-        posts, total = await posts_repo.list_posts(50, (page - 1) * 50, queue_id=None, statuses=["failed"], group_by=group or None, group_filter=group_filter or None, sort_dir=dir)
+        posts, total = await queries.list_posts(50, (page - 1) * 50, queue_id=None, statuses=["failed"], group_by=group or None, group_filter=group_filter or None, sort_dir=dir)
         for p in posts:
             decorate_post(p, queues_by_id)
         sections = sections_flat(posts, group, queues_by_id)
     elif scope == "duplicates":
-        posts, total = await posts_repo.list_posts(50, (page - 1) * 50, queue_id=None, statuses=["duplicate", "possible_duplicate"], group_by=group or None, group_filter=group_filter or None, sort_dir=dir)
+        posts, total = await queries.list_posts(50, (page - 1) * 50, queue_id=None, statuses=["duplicate", "possible_duplicate"], group_by=group or None, group_filter=group_filter or None, sort_dir=dir)
         await attach_duplicate_refs(posts)
         for p in posts:
             decorate_post(p, queues_by_id)
         sections = sections_flat(posts, group, queues_by_id)
     else:  # all
-        posts, total = await posts_repo.list_posts(50, (page - 1) * 50, queue_id=None, statuses=statuses or None, group_by=group or None, group_filter=group_filter or None, sort_dir=dir)
+        posts, total = await queries.list_posts(50, (page - 1) * 50, queue_id=None, statuses=statuses or None, group_by=group or None, group_filter=group_filter or None, sort_dir=dir)
         await attach_duplicate_refs(posts)
         for p in posts:
             decorate_post(p, queues_by_id)
@@ -170,9 +175,8 @@ async def page_gelbooru(request: Request, _user: str = Depends(verify_user)) -> 
     db_ok = await ensure_db()
     if not db_ok:
         return templates.TemplateResponse(request, "pages/gelbooru.html", _ctx(request, db_ok=False, subs=[], seen=[]))
-    from app.repositories import gelbooru_subs as gb_repo
-    subs = await gb_repo.list_subs()
-    seen = await gb_repo.list_seen_posts(limit=100)
+    subs = await queries.gelbooru_subscriptions()
+    seen = await queries.gelbooru_seen_posts(limit=100)
     return templates.TemplateResponse(request, "pages/gelbooru.html", _ctx(request, db_ok=True, subs=subs, seen=seen))
 
 
@@ -192,8 +196,7 @@ async def page_settings(request: Request, _user: str = Depends(verify_user)) -> 
     db_ok = await ensure_db()
     if not db_ok:
         return templates.TemplateResponse(request, "pages/settings.html", _ctx(request, db_ok=False, settings={}))
-    from app.services import runtime_settings
-    s = await runtime_settings.get_all()
+    s = await queries.settings_all()
     return templates.TemplateResponse(request, "pages/settings.html", _ctx(request, db_ok=True, settings=s))
 
 

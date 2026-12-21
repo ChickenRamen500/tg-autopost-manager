@@ -24,7 +24,7 @@
             <tbody>
                 {% for s in subs %}
                 <tr>
-                    <td>{{ s.tags }}</td>
+                    <td>{{ s.tags|join(' ') }}</td>
                     <td>{{ s.queue_name or '—' }}</td>
                     <td>{{ s.interval_hours }} ч</td>
                     <td>
@@ -59,7 +59,7 @@
                 {% for s in seen %}
                 <tr>
                     <td>#{{ s.id }}</td>
-                    <td>{{ s.tags[:50] }}</td>
+                    <td>{{ s.tags[:50]|join(' ') }}</td>
                     <td>{{ s.sub_id }}</td>
                     <td>
                         <button class="btn btn-primary btn-sm">Отправить</button>

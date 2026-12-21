@@ -70,7 +70,7 @@
                 <tr>
                     <td>{{ c.name }}</td>
                     <td>@{{ c.username or '—' }}</td>
-                    <td>{{ c.channel_id }}</td>
+                    <td>{{ c.tg_chat_id }}</td>
                     <td>
                         {% if c.is_active %}
                         <span class="badge badge-success">Активен</span>
@@ -102,8 +102,8 @@
             <tbody>
                 {% for r in rules %}
                 <tr>
-                    <td>{{ r.source_type }}: {{ r.source_channel }}</td>
-                    <td>{{ r.queue_name }}</td>
+                    <td>{{ r.source_type }}: {{ r.source_pattern }}</td>
+                    <td>{{ r.queue_name or '—' }}</td>
                     <td>{{ r.priority }}</td>
                 </tr>
                 {% endfor %}
