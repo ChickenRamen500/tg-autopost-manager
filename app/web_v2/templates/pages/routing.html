@@ -1,0 +1,73 @@
+{% extends 'base.html' %}
+{% import 'partials/macros.html' as m with context %}
+
+{% block content %}
+<div class="page-head">
+    <div class="page-head-text">
+        <h2>Маршрутизация</h2>
+        <p class="page-sub">Правила автоматически раскладывают новые посты из источников по очередям</p>
+    </div>
+</div>
+
+<div class="grid-2col">
+    <div class="card">
+        <div class="card-head"><h3>{{ icon('route') }} Правила</h3></div>
+        {% if rules %}
+        <div class="table-wrap borderless">
+            <table class="table">
+                <thead><tr><th class="num">Приор.</th><th>Источник</th><th>Шаблон</th><th>Очередь</th><th></th></tr></thead>
+                <tbody>
+                {% for r in rules %}
+                <tr>
+                    <td class="num muted">{{ r.priority }}</td>
+                    <td>{% if r.source_type == 'any' %}<span class="badge st-new">любой</span>
+                        {% else %}<span class="badge st-downloading">{{ r.source_type }}</span>{% endif %}</td>
+                    <td class="mono">{{ r.source_pattern }}</td>
+                    <td><a class="row-link" href="/queues/{{ r.target_queue_id }}">{{ r.target_queue_name or '— удалена —' }}</a>
+                        <div class="muted small">{{ r.target_channel_name or '' }}</div></td>
+                    <td class="col-actions">
+                        <form method="post" action="/action/routing/{{ r.id }}/delete" data-confirm="Удалить правило?">
+                            {{ m.back_field('/routing') }}
+                            <button type="submit" class="icon-btn danger" title="Удалить">{{ icon('trash') }}</button>
+                        </form>
+                    </td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        {{ m.empty_state('route', 'Правил нет', 'Без правил все новые посты попадают во «Входящие», откуда их назначают вручную.') }}
+        {% endif %}
+    </div>
+
+    <div class="card">
+        <div class="card-head"><h3>{{ icon('plus') }} Новое правило</h3></div>
+        <form method="post" action="/action/routing/create" class="stack-form">
+            {{ m.back_field('/routing') }}
+            <label class="field"><span>Источник</span>
+                <select name="source_type">
+                    {% for key, label in source_types %}
+                    <option value="{{ key }}">{{ label }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+            <label class="field"><span>Шаблон <em>— подстрока в тегах/названии источника, «*» = всё</em></span>
+                <input type="text" name="source_pattern" required placeholder="например: 1girl или *"></label>
+            <label class="field"><span>Очередь-получатель</span>
+                <select name="target_queue_id" required>
+                    {% if not queues %}<option value="" disabled selected>— нет очередей —</option>{% endif %}
+                    {% for q in queues %}
+                    <option value="{{ q.id }}">{{ q.name }} — {{ q.channel_name or '—' }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+            <label class="field"><span>Приоритет <em>— больше = раньше применяется</em></span>
+                <input type="number" name="priority" value="0"></label>
+            <div class="dlg-actions left">
+                <button type="submit" class="btn btn-primary" {% if not queues %}disabled{% endif %}>Создать правило</button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endblock %}

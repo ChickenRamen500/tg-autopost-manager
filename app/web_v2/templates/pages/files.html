@@ -1,0 +1,93 @@
+{% extends 'base.html' %}
+{% import 'partials/macros.html' as m with context %}
+
+{% block content %}
+<div class="page-head">
+    <div class="page-head-text">
+        <h2>Локальные файлы</h2>
+        <p class="page-sub">Медиа с сервера: добавляйте в очереди, просматривайте, раскладывайте отправленное</p>
+    </div>
+    <div class="page-head-actions">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-mkdir">{{ icon('folder_plus') }} Создать папку</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-roots">{{ icon('settings') }} Папки-источники</button>
+    </div>
+</div>
+
+<div class="files-layout">
+    <div class="card files-main">
+        <div class="files-toolbar">
+            <div class="breadcrumbs" id="breadcrumbs"></div>
+            <div class="files-toolbar-right">
+                <label class="switch small"><input type="checkbox" id="hide-sent" checked><span>Скрыть добавленные</span></label>
+                <select id="sort-sel">
+                    <option value="name">По имени</option>
+                    <option value="-name">По имени ↓</option>
+                    <option value="size">По размеру</option>
+                    <option value="type">По типу</option>
+                    <option value="modified">По изменению</option>
+                </select>
+            </div>
+        </div>
+        <div class="files-status muted" id="files-status">Загрузка…</div>
+        <div id="folders-list" class="folders-list"></div>
+        <div id="files-list" class="files-grid"></div>
+        <div class="list-footer" id="files-footer" hidden>
+            <div class="list-meta" id="files-meta"></div>
+            <nav class="pagination" id="files-pagination"></nav>
+        </div>
+    </div>
+
+    <div class="card files-panel" id="add-panel">
+        <div class="card-head"><h3>{{ icon('plus') }} Добавить в очередь</h3><span class="badge" id="sel-count">0</span></div>
+        <p class="muted small">Отметьте файлы слева — они появятся здесь.</p>
+        <div class="selected-files" id="selected-files"></div>
+        <form id="add-form" class="stack-form">
+            <label class="field"><span>Куда</span>
+                <select id="add-queue">
+                    <option value="">Входящие</option>
+                    {% for q in queues %}<option value="{{ q.id }}">{{ q.name }} — {{ q.channel_name or '—' }}</option>{% endfor %}
+                </select></label>
+            <label class="field"><span>Подпись <em>(необязательно)</em></span>
+                <input type="text" id="add-title" maxlength="500" placeholder="Текст к посту"></label>
+            <label class="switch"><input type="checkbox" id="add-album"><span>Одним альбомом</span></label>
+            <label class="switch" title="Медиа попадёт в раздел «Обработка» (кроп/замазывание марок) перед отправкой">
+                <input type="checkbox" id="add-processing" checked><span>Нужна обработка</span></label>
+            <button type="button" class="btn btn-primary" id="add-btn" disabled>{{ icon('upload') }} Добавить</button>
+        </form>
+        <div class="files-panel-extra">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-move-sent" title="Переместить отправленные файлы текущей папки в подпапку sent/">
+                {{ icon('folder') }} Отправленные → в sent/
+            </button>
+        </div>
+    </div>
+</div>
+
+<dialog class="dlg" id="dlg-mkdir">
+    <form id="mkdir-form">
+        <h3 class="dlg-title">{{ icon('folder_plus') }} Новая папка</h3>
+        <label class="field"><span>Имя папки</span><input type="text" id="mkdir-name" required placeholder="Новая папка"></label>
+        <div class="dlg-actions">
+            <button type="button" class="btn btn-secondary" data-close>Отмена</button>
+            <button type="submit" class="btn btn-primary">Создать</button>
+        </div>
+    </form>
+</dialog>
+
+<dialog class="dlg dlg-lg" id="dlg-roots">
+    <div class="dlg-title-row">
+        <h3 class="dlg-title">{{ icon('settings') }} Папки-источники</h3>
+        <button type="button" class="icon-btn" data-close>{{ icon('x') }}</button>
+    </div>
+    <p class="dlg-sub">Корневые папки файлового браузера. Можно указать Windows-путь (например <span class="mono">N:\media\saved</span>) — бот сам найдёт его среди примонтированных дисков.</p>
+    <div id="roots-list" class="roots-list"></div>
+    <form id="roots-add-form" class="roots-add">
+        <input type="text" id="roots-add-path" placeholder="Путь: /mnt/d/media или N:\media\saved">
+        <button type="submit" class="btn btn-primary btn-sm">{{ icon('plus') }} Добавить</button>
+    </form>
+    <div id="roots-choice" class="roots-choice" hidden></div>
+</dialog>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/js/files.js?v={{ app_version }}"></script>
+{% endblock %}

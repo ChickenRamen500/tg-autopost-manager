@@ -1,0 +1,108 @@
+{% extends 'base.html' %}
+{% import 'partials/macros.html' as m with context %}
+
+{% block content %}
+<div class="page-head">
+    <div class="page-head-text">
+        <h2>Обработка</h2>
+        <p class="page-sub">Кроп, замазывание марок и сжатие видео перед публикацией · прогресс обновляется автоматически</p>
+    </div>
+</div>
+
+<div class="stat-strip">
+    <div class="stat-mini"><span class="stat-mini-num" data-counter="waiting">{{ counts.waiting }}</span><span>ждут обработки</span></div>
+    <div class="stat-mini {% if counts.processing_now %}is-active{% endif %}"><span class="stat-mini-num" data-counter="processing">{{ counts.processing_now }}</span><span>обрабатывается сейчас</span></div>
+    <div class="stat-mini"><span class="stat-mini-num">{{ counts.done }}</span><span>завершено</span></div>
+</div>
+
+<div class="processing-page" data-poll="processing">
+
+{% if waiting %}
+<div class="card">
+    <div class="card-head">
+        <h3>{{ icon('clock') }} В ожидании</h3>
+        <form method="post" action="/action/processing/batch-skip" id="batch-skip-form"
+              data-confirm="Отправить все выбранные посты БЕЗ обработки?">
+            {{ m.back_field('/processing') }}
+            <span class="bulk-targets" data-bulk-targets></span>
+            <button type="submit" class="btn btn-secondary btn-sm" id="batch-skip-btn" disabled>{{ icon('send') }} Отправить выбранные без обработки</button>
+        </form>
+    </div>
+    <div class="table-wrap borderless">
+        <table class="table">
+            <thead><tr>
+                <th class="col-check"><input type="checkbox" data-bulk-master aria-label="Выбрать все"></th>
+                <th class="col-thumb"></th><th>Пост</th><th class="hide-md">Очередь</th><th>Статус</th><th class="hide-sm">Прогресс</th><th></th>
+            </tr></thead>
+            <tbody>
+            {% for p in waiting %}
+            <tr data-prow="{{ p.id }}">
+                <td class="col-check"><input type="checkbox" class="js-bulk js-proc" value="{{ p.id }}"></td>
+                <td class="col-thumb">{{ m.thumb(p) }}</td>
+                <td>
+                    <div class="post-id">#{{ p.id }} · {{ ft_label(p.file_type) }}</div>
+                    {% if p.original_caption %}<div class="post-cap">{{ p.original_caption | truncate(70) }}</div>{% endif %}
+                    {% if p.file_size %}<div class="post-flags muted">{{ fmt_size(p.file_size) }}</div>{% endif %}
+                </td>
+                <td class="hide-md">
+                    {% if p.queue_id %}<span class="q-badge">{{ p.queue_name or '#' ~ p.queue_id }}</span>{% else %}<span class="q-badge q-inbox">Входящие</span>{% endif %}
+                </td>
+                <td>
+                    {{ m.pstatus_badge(p.processing_status) }}
+                    {% if p.processing_status == 'failed' and p.processing_error %}
+                        <div class="post-error" title="{{ p.processing_error }}">{{ p.processing_error | truncate(50) }}</div>
+                    {% endif %}
+                </td>
+                <td class="hide-sm">
+                    <div class="progress" data-progress="{{ p.id }}" {% if p.processing_status != 'processing' %}hidden{% endif %}><div class="progress-bar"></div><span class="progress-label"></span></div>
+                </td>
+                <td class="col-actions">
+                    <a class="btn btn-primary btn-sm" href="/processing/{{ p.id }}">{{ icon('scissors') }} Редактор</a>
+                    <form method="post" action="/action/processing/{{ p.id }}/retry" class="inline">
+                        {{ m.back_field('/processing') }}
+                        <button type="submit" class="icon-btn" title="Вернуть в очередь обработки">{{ icon('refresh') }}</button>
+                    </form>
+                </td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% else %}
+{{ m.empty_state('check', 'Нечего обрабатывать', 'Видео и картинки с включённой обработкой появятся здесь автоматически — из локальных файлов, ЛС или очередей с политикой обработки.') }}
+{% endif %}
+
+{% if done %}
+<div class="card">
+    <div class="card-head"><h3>{{ icon('check') }} Завершённые</h3></div>
+    <div class="table-wrap borderless">
+        <table class="table">
+            <thead><tr><th class="col-thumb"></th><th>Пост</th><th class="hide-md">Очередь</th><th>Результат</th><th></th></tr></thead>
+            <tbody>
+            {% for p in done %}
+            <tr>
+                <td class="col-thumb">{{ m.thumb(p) }}</td>
+                <td>
+                    <div class="post-id">#{{ p.id }} · {{ ft_label(p.file_type) }}</div>
+                    {% if p.original_caption %}<div class="post-cap">{{ p.original_caption | truncate(70) }}</div>{% endif %}
+                    {% if p.processing_status == 'failed' and p.processing_error %}
+                        <div class="post-error" title="{{ p.processing_error }}">{{ p.processing_error | truncate(60) }}</div>
+                    {% endif %}
+                </td>
+                <td class="hide-md">
+                    {% if p.queue_id %}<span class="q-badge">{{ p.queue_name or '#' ~ p.queue_id }}</span>{% else %}<span class="q-badge q-inbox">Входящие</span>{% endif %}
+                </td>
+                <td>{{ m.pstatus_badge(p.processing_status) }}</td>
+                <td class="col-actions">
+                    <a class="btn btn-secondary btn-sm" href="/processing/{{ p.id }}">{{ icon('eye') }} Открыть</a>
+                </td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endif %}
+</div>
+{% endblock %}

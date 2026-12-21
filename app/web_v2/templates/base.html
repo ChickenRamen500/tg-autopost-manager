@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}{{ page_title }} · {{ app_name }}{% endblock %}</title>
+    <link rel="stylesheet" href="/static/css/app.css?v={{ app_version }}">
+    <script>
+        /* Раннее применение сохранённой плотности таблиц (до первой отрисовки) */
+        try { if (localStorage.getItem('tgq2_dense') === '1') document.documentElement.classList.add('dense'); } catch (e) {}
+    </script>
+    {% block extra_head %}{% endblock %}
+</head>
+<body data-page="{{ active_page }}">
+
+<aside class="sidebar" id="sidebar" aria-label="Основная навигация">
+    <div class="brand">
+        <span class="brand-mark" aria-hidden="true">{{ icon('send') }}</span>
+        <span class="brand-name">Autopost</span>
+        <span class="brand-badge">v2</span>
+    </div>
+    <nav class="nav">
+        <a class="nav-item {% if active_page == 'dashboard' %}active{% endif %}" href="/">
+            {{ icon('home') }}<span>Обзор</span>
+        </a>
+        <div class="nav-group">Контент</div>
+        <a class="nav-item {% if active_page == 'posts' %}active{% endif %}" href="/posts">
+            {{ icon('image') }}<span>Посты</span>
+            {% if stats and stats.inbox_total %}<span class="nav-count" title="Во Входящих">{{ stats.inbox_total }}</span>{% endif %}
+        </a>
+        <a class="nav-item {% if active_page == 'processing' %}active{% endif %}" href="/processing">
+            {{ icon('film') }}<span>Обработка</span>
+        </a>
+        <div class="nav-group">Источники</div>
+        <a class="nav-item {% if active_page == 'gelbooru' %}active{% endif %}" href="/gelbooru">
+            {{ icon('cloud') }}<span>Gelbooru</span>
+        </a>
+        <a class="nav-item {% if active_page == 'files' %}active{% endif %}" href="/files">
+            {{ icon('folder') }}<span>Локальные файлы</span>
+        </a>
+        <div class="nav-group">Система</div>
+        <a class="nav-item {% if active_page == 'queues' %}active{% endif %}" href="/queues">
+            {{ icon('layers') }}<span>Очереди</span>
+        </a>
+        <a class="nav-item {% if active_page == 'channels' %}active{% endif %}" href="/channels">
+            {{ icon('broadcast') }}<span>Каналы</span>
+        </a>
+        <a class="nav-item {% if active_page == 'routing' %}active{% endif %}" href="/routing">
+            {{ icon('route') }}<span>Маршрутизация</span>
+        </a>
+        <a class="nav-item {% if active_page == 'settings' %}active{% endif %}" href="/settings">
+            {{ icon('settings') }}<span>Настройки</span>
+        </a>
+    </nav>
+    <div class="sidebar-foot">
+        <span class="live-dot" id="worker-dot" data-state="unknown"></span>
+        <span id="worker-label">бот</span>
+        <span class="foot-version">{{ app_version }}</span>
+    </div>
+</aside>
+<div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
+
+<div class="layout">
+    <header class="topbar">
+        <button type="button" class="icon-btn burger" id="burger" aria-label="Меню">{{ icon('menu') }}</button>
+        <h1 class="page-title">{{ page_title }}</h1>
+        <form class="searchbox" action="/posts" method="get" role="search">
+            <input type="hidden" name="tab" value="all">
+            {{ icon('search') }}
+            <input type="search" name="q" placeholder="Поиск: подпись, теги, id…" autocomplete="off">
+        </form>
+        {% if failed_count %}
+        <a class="errors-pill" href="/posts?tab=errors" title="Посты с ошибками отправки">
+            {{ icon('alert') }}<span>Ошибки: {{ failed_count }}</span>
+        </a>
+        {% endif %}
+        <a class="btn btn-ghost btn-sm old-link" id="old-ui-link" href="#" target="_blank" rel="noopener">
+            {{ icon('external') }}<span class="old-link-label">Старая версия</span>
+        </a>
+    </header>
+
+    <main class="content" id="content">
+        {% block content %}{% endblock %}
+    </main>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+{% block dialogs %}{% endblock %}
+
+<script src="/static/js/app.js?v={{ app_version }}"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

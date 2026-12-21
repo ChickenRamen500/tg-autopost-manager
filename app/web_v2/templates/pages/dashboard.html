@@ -1,0 +1,149 @@
+{% extends 'base.html' %}
+{% import 'partials/macros.html' as m with context %}
+
+{% block content %}
+<div class="page-head">
+    <div class="page-head-text">
+        <h2>Обзор</h2>
+        <p class="page-sub">Состояние системы, очереди и последние события · обновляется автоматически</p>
+    </div>
+    <div class="page-head-actions">
+        <a class="btn btn-secondary btn-sm" href="/files">{{ icon('upload') }} Добавить файлы</a>
+        <a class="btn btn-secondary btn-sm" href="/channels">{{ icon('broadcast') }} Каналы</a>
+    </div>
+</div>
+
+<div class="stats-grid" data-poll="stats">
+    <a class="stat-card" href="/posts">
+        <span class="stat-ic ic-indigo">{{ icon('image') }}</span>
+        <span class="stat-body"><b class="stat-num" data-stat="total">{{ stats.total }}</b><span class="stat-label">всего постов</span></span>
+    </a>
+    <a class="stat-card" href="/posts?tab=inbox">
+        <span class="stat-ic ic-sky">{{ icon('inbox') }}</span>
+        <span class="stat-body"><b class="stat-num" data-stat="inbox_total">{{ stats.inbox_total }}</b><span class="stat-label">во входящих</span></span>
+    </a>
+    <a class="stat-card" href="/posts?tab=queued">
+        <span class="stat-ic ic-violet">{{ icon('layers') }}</span>
+        <span class="stat-body"><b class="stat-num" data-stat="queued_total">{{ stats.queued_total }}</b><span class="stat-label">ждут в очередях</span></span>
+    </a>
+    <a class="stat-card" href="/posts?tab=sent">
+        <span class="stat-ic ic-green">{{ icon('check') }}</span>
+        <span class="stat-body">
+            <b class="stat-num" data-stat="counts.sent">{{ stats.counts.get('sent', 0) }}</b>
+            <span class="stat-label">отправлено <span class="stat-sub" data-stat="sent_today">+{{ stats.sent_today }} сегодня</span></span>
+        </span>
+    </a>
+    <a class="stat-card {% if stats.counts.get('failed') %}is-danger{% endif %}" href="/posts?tab=errors">
+        <span class="stat-ic ic-red">{{ icon('alert') }}</span>
+        <span class="stat-body"><b class="stat-num" data-stat="counts.failed">{{ stats.counts.get('failed', 0) }}</b><span class="stat-label">с ошибками</span></span>
+    </a>
+</div>
+
+<div class="dash-grid">
+    <div class="card dash-queues">
+        <div class="card-head">
+            <h3>{{ icon('layers') }} Очереди</h3>
+            <a class="link" href="/queues">все →</a>
+        </div>
+        {% if queues %}
+        <table class="table mini-table">
+            <thead><tr><th>Очередь</th><th>Канал</th><th class="hide-sm">Интервал</th><th class="num">Ждут</th><th class="num hide-sm">Ошибки</th><th></th></tr></thead>
+            <tbody>
+            {% for q in queues %}
+            <tr>
+                <td><a class="row-link" href="/queues/{{ q.id }}">{{ q.name }}</a>
+                    {% if not q.is_active %}<span class="badge st-paused">пауза</span>{% endif %}</td>
+                <td class="muted">{{ q.channel_name or '—' }}</td>
+                <td class="muted hide-sm">{{ q.interval_minutes }} мин</td>
+                <td class="num"><b>{{ q.pending_count }}</b></td>
+                <td class="num hide-sm {% if q.failed_count %}text-danger{% endif %}">{{ q.failed_count }}</td>
+                <td class="col-actions">
+                    <form method="post" action="/action/queues/{{ q.id }}/toggle">
+                        {{ m.back_field('/') }}
+                        <button type="submit" class="icon-btn" title="{% if q.is_active %}Поставить на паузу{% else %}Запустить{% endif %}">
+                            {% if q.is_active %}{{ icon('pause') }}{% else %}{{ icon('play') }}{% endif %}
+                        </button>
+                    </form>
+                </td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        {% else %}
+        {{ m.empty_state('layers', 'Очередей пока нет', 'Создайте первую очередь — она начнёт публиковать посты в канал по расписанию.', 'Создать очередь', '/queues') }}
+        {% endif %}
+    </div>
+
+    <div class="card dash-status">
+        <div class="card-head"><h3>{{ icon('zap') }} Система</h3></div>
+        <div class="status-rows">
+            <div class="status-row">
+                <span>{{ icon('user') }} Бот / воркер</span>
+                <span class="badge" id="dash-worker" data-state="{{ 'ok' if worker.status == 'ok' else 'warn' }}">
+                    {% if worker.status == 'ok' %}работает{% elif worker.status == 'unreachable' %}недоступен{% else %}неизвестно{% endif %}
+                </span>
+            </div>
+            <div class="status-row">
+                <span>{{ icon('download') }} Задачи скачивания</span>
+                <span class="muted" id="dash-tq">
+                    {{ task_queue.get('queued', 0) }} в очереди · {{ task_queue.get('in_progress', 0) }} выполняется · {{ task_queue.get('error', 0) }} ошибок
+                </span>
+            </div>
+            <div class="status-row">
+                <span>{{ icon('copy') }} Дубликаты</span>
+                <span class="muted">{{ stats.counts.get('duplicate', 0) + stats.counts.get('possible_duplicate', 0) }} найдено</span>
+            </div>
+            <div class="status-row">
+                <span>{{ icon('film') }} Обработка</span>
+                <a class="link" href="/processing">раздел обработки →</a>
+            </div>
+        </div>
+    </div>
+
+    <div class="card dash-inbox">
+        <div class="card-head">
+            <h3>{{ icon('inbox') }} Последние входящие</h3>
+            <a class="link" href="/posts?tab=inbox">все →</a>
+        </div>
+        {% if inbox %}
+        <ul class="feed">
+            {% for p in inbox %}
+            <li>
+                {{ m.thumb(p, 'sm') }}
+                <div class="feed-body">
+                    <a class="feed-title" href="/posts?q={{ p.id }}">#{{ p.id }} · {{ (p.original_caption or 'Без подписи') | truncate(48) }}</a>
+                    <span class="feed-meta">{{ m.source_badge(p) }} · {{ fmt_dt(p.created_at) }}</span>
+                </div>
+                {{ m.status_badge(p.status) }}
+            </li>
+            {% endfor %}
+        </ul>
+        {% else %}
+        {{ m.empty_state('inbox', 'Входящие пусты', 'Перешлите боту фото или видео — они появятся здесь.') }}
+        {% endif %}
+    </div>
+
+    <div class="card dash-sent">
+        <div class="card-head">
+            <h3>{{ icon('send') }} Недавно отправлено</h3>
+            <a class="link" href="/posts?tab=sent">архив →</a>
+        </div>
+        {% if sent %}
+        <ul class="feed">
+            {% for p in sent %}
+            <li>
+                {{ m.thumb(p, 'sm') }}
+                <div class="feed-body">
+                    <span class="feed-title">#{{ p.id }} · {{ (p.original_caption or 'Без подписи') | truncate(48) }}</span>
+                    <span class="feed-meta">{{ fmt_dt(p.sent_at) }} · {{ queues_by_id[p.queue_id].name if p.queue_id and queues_by_id.get(p.queue_id) else 'очередь удалена' }}</span>
+                </div>
+                <a class="icon-btn" href="{{ p.preview.url if p.preview else '#' }}" target="_blank" rel="noopener" title="Открыть медиа">{{ icon('eye') if p.preview else icon('file') }}</a>
+            </li>
+            {% endfor %}
+        </ul>
+        {% else %}
+        {{ m.empty_state('send', 'Ничего не отправлено', 'Как только очереди начнут публиковать посты, они появятся здесь.') }}
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,68 @@
+{# Поля формы очереди (создание/редактирование). Ожидает: q (dict|none), channels #}
+{% import 'partials/macros.html' as m with context %}
+<div class="form-grid">
+    <label class="field span-2">
+        <span>Название</span>
+        <input type="text" name="name" required maxlength="200" value="{{ q.name if q else '' }}" placeholder="Например: Основная лента">
+    </label>
+    <label class="field">
+        <span>Канал</span>
+        <select name="channel_id" required>
+            {% if not channels %}
+                <option value="" disabled selected>— сначала создайте канал —</option>
+            {% else %}
+                {% for c in channels %}
+                    <option value="{{ c.id }}" {% if q and q.channel_id == c.id %}selected{% endif %}>
+                        {{ c.name }}{% if c.username %} (@{{ c.username }}){% endif %}{% if not c.is_active %} — выключен{% endif %}
+                    </option>
+                {% endfor %}
+            {% endif %}
+        </select>
+    </label>
+    <label class="field">
+        <span>Интервал, мин</span>
+        <input type="number" name="interval_minutes" min="1" step="1" required value="{{ q.interval_minutes if q else 60 }}">
+    </label>
+</div>
+
+<div class="form-grid form-toggles">
+    <label class="switch"><input type="checkbox" name="is_active" value="on" {% if not q or q.is_active %}checked{% endif %}><span>Активна</span></label>
+    <label class="switch"><input type="checkbox" name="shuffle_enabled" value="on" {% if not q or q.shuffle_enabled %}checked{% endif %}><span>Перемешивать порядок</span></label>
+    <label class="switch"><input type="checkbox" name="group_albums" value="on" {% if q and q.group_albums %}checked{% endif %}><span>Группировать альбомы</span></label>
+    <label class="switch" title="Видео из этой очереди сначала попадёт в «Обработку» (кроп/замазывание марок)"><input type="checkbox" name="crop_video" value="on" {% if q and q.crop_video %}checked{% endif %}><span>Обработка видео</span></label>
+    <label class="switch" title="Удалять оригинальную подпись поста при отправке"><input type="checkbox" name="strip_caption" value="on" {% if q and q.strip_caption %}checked{% endif %}><span>Убирать подпись</span></label>
+</div>
+
+<label class="field">
+    <span>Подпись к постам <em>— добавляется к каждому сообщению</em></span>
+    <input type="text" name="signature_template" maxlength="500" placeholder="например: © @username" value="{{ q.signature_template if q and q.signature_template else '' }}">
+</label>
+
+<div class="form-grid">
+    <label class="field">
+        <span>Работает с <em>(пусто = сразу)</em></span>
+        <input type="datetime-local" name="start_at" value="{{ m.dt_local(q.start_at if q else none) }}">
+    </label>
+    <label class="field">
+        <span>До <em>(пусто = бессрочно)</em></span>
+        <input type="datetime-local" name="end_at" value="{{ m.dt_local(q.end_at if q else none) }}">
+    </label>
+    <label class="field">
+        <span>Ежедневное окно с</span>
+        <input type="time" name="daily_window_start" value="{{ q.daily_window_start if q and q.daily_window_start else '' }}">
+    </label>
+    <label class="field">
+        <span>Ежедневное окно до</span>
+        <input type="time" name="daily_window_end" value="{{ q.daily_window_end if q and q.daily_window_end else '' }}">
+    </label>
+</div>
+<label class="field">
+    <span>Когда время работы закончится</span>
+    <select name="end_strategy">
+        {% set cur = q.end_strategy if q and q.end_strategy else 'continue_next_day' %}
+        <option value="continue_next_day" {% if cur == 'continue_next_day' %}selected{% endif %}>Продолжить на следующий день</option>
+        <option value="continue_after_end" {% if cur == 'continue_after_end' %}selected{% endif %}>Игнорировать ограничение — слать по интервалу</option>
+        <option value="move_to_inbox" {% if cur == 'move_to_inbox' %}selected{% endif %}>Перенести посты во Входящие</option>
+        <option value="delete" {% if cur == 'delete' %}selected{% endif %}>Удалить неотправленные посты</option>
+    </select>
+</label>

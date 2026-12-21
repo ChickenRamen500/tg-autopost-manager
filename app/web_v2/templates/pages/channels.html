@@ -1,0 +1,92 @@
+{% extends 'base.html' %}
+{% import 'partials/macros.html' as m with context %}
+
+{% block content %}
+<div class="page-head">
+    <div class="page-head-text">
+        <h2>Каналы</h2>
+        <p class="page-sub">Telegram-каналы, куда бот публикует посты</p>
+    </div>
+    <div class="page-head-actions">
+        <button type="button" class="btn btn-primary btn-sm" data-dialog-open="dlg-channel-create">{{ icon('plus') }} Добавить канал</button>
+    </div>
+</div>
+
+{% if channels %}
+<div class="table-wrap">
+    <table class="table">
+        <thead>
+        <tr><th>Канал</th><th>Username</th><th class="hide-sm">Chat ID</th><th class="num hide-sm">Очередей</th><th class="num">Ждут отправки</th><th>Статус</th><th></th></tr>
+        </thead>
+        <tbody>
+        {% for c in channels %}
+        <tr>
+            <td><b>{{ c.name }}</b></td>
+            <td class="muted">{% if c.username %}@{{ c.username }}{% else %}—{% endif %}</td>
+            <td class="muted hide-sm mono">{{ c.tg_chat_id }}</td>
+            <td class="num hide-sm">{{ c.queues_count }}</td>
+            <td class="num">{{ c.pending_count }}</td>
+            <td>
+                {% if c.is_active %}<span class="badge st-sent">активен</span>{% else %}<span class="badge st-paused">выключен</span>{% endif %}
+            </td>
+            <td class="col-actions">
+                <details class="menu">
+                    <summary class="icon-btn">{{ icon('more') }}</summary>
+                    <div class="menu-panel">
+                        <button type="button" class="menu-item" data-dialog-open="dlg-channel-edit-{{ c.id }}">{{ icon('pencil') }} Изменить</button>
+                        <div class="menu-sep"></div>
+                        <form method="post" action="/action/channels/{{ c.id }}/delete"
+                              data-confirm="Удалить канал «{{ c.name }}»? Все его очереди и неотправленные посты будут удалены.">
+                            {{ m.back_field('/channels') }}
+                            <button type="submit" class="menu-item danger">{{ icon('trash') }} Удалить</button>
+                        </form>
+                    </div>
+                </details>
+            </td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% else %}
+{{ m.empty_state('broadcast', 'Каналов нет', 'Добавьте Telegram-канал, в который бот будет публиковать посты. Бот должен быть админом канала.') }}
+{% endif %}
+
+<dialog class="dlg" id="dlg-channel-create">
+    <form method="post" action="/action/channels/create">
+        {{ m.back_field('/channels') }}
+        <h3 class="dlg-title">{{ icon('plus') }} Новый канал</h3>
+        <label class="field"><span>Название</span>
+            <input type="text" name="name" required maxlength="200" placeholder="Например: Мой канал"></label>
+        <label class="field"><span>Chat ID <em>— числовой id канала (-100…), узнаётся у @userinfobot или через пересылку поста боту</em></span>
+            <input type="number" name="tg_chat_id" required placeholder="-1001234567890"></label>
+        <label class="field"><span>Username <em>(необязательно)</em></span>
+            <input type="text" name="username" maxlength="100" placeholder="my_channel"></label>
+        <label class="switch"><input type="checkbox" name="is_active" value="on" checked><span>Активен</span></label>
+        <div class="dlg-actions">
+            <button type="button" class="btn btn-secondary" data-close>Отмена</button>
+            <button type="submit" class="btn btn-primary">Добавить</button>
+        </div>
+    </form>
+</dialog>
+
+{% for c in channels %}
+<dialog class="dlg" id="dlg-channel-edit-{{ c.id }}">
+    <form method="post" action="/action/channels/{{ c.id }}/edit">
+        {{ m.back_field('/channels') }}
+        <h3 class="dlg-title">{{ icon('pencil') }} Канал «{{ c.name }}»</h3>
+        <label class="field"><span>Название</span>
+            <input type="text" name="name" required maxlength="200" value="{{ c.name }}"></label>
+        <label class="field"><span>Chat ID</span>
+            <input type="number" name="tg_chat_id" required value="{{ c.tg_chat_id }}"></label>
+        <label class="field"><span>Username</span>
+            <input type="text" name="username" maxlength="100" value="{{ c.username or '' }}"></label>
+        <label class="switch"><input type="checkbox" name="is_active" value="on" {% if c.is_active %}checked{% endif %}><span>Активен</span></label>
+        <div class="dlg-actions">
+            <button type="button" class="btn btn-secondary" data-close>Отмена</button>
+            <button type="submit" class="btn btn-primary">Сохранить</button>
+        </div>
+    </form>
+</dialog>
+{% endfor %}
+{% endblock %}

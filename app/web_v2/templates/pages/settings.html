@@ -1,0 +1,99 @@
+{% extends 'base.html' %}
+{% import 'partials/macros.html' as m with context %}
+
+{% block content %}
+<div class="page-head">
+    <div class="page-head-text">
+        <h2>Настройки</h2>
+        <p class="page-sub">Поведение бота: скачивание, отправка, дубликаты и файлы · применяются сразу, без перезапуска</p>
+    </div>
+</div>
+
+<form method="post" action="/action/settings/save" class="settings-form">
+    {{ m.back_field('/settings') }}
+
+    <div class="card">
+        <div class="card-head"><h3>{{ icon('download') }} Скачивание (воркер)</h3></div>
+        <div class="form-grid">
+            <label class="field"><span>Таймаут скачивания, сек</span>
+                <input type="number" name="download_timeout" min="5" max="3600" value="{{ f.download_timeout }}">
+                <em class="field-hint">Сколько ждать файл от источника</em></label>
+            <label class="field"><span>Попыток скачивания</span>
+                <input type="number" name="download_attempts" min="1" max="10" value="{{ f.download_attempts }}">
+                <em class="field-hint">До перевода поста в ошибку</em></label>
+            <label class="field"><span>Пауза между попытками, сек</span>
+                <input type="number" name="retry_delay" min="0" max="3600" value="{{ f.retry_delay }}">
+                <em class="field-hint">Даёт источнику «отдохнуть» после сбоя</em></label>
+            <label class="field"><span>Сброс зависших задач, мин</span>
+                <input type="number" name="stale_timeout" min="1" max="1440" value="{{ f.stale_timeout }}">
+                <em class="field-hint">Задача, «висящая» дольше — перезапускается</em></label>
+        </div>
+    </div>
+
+    <div class="card">
+        <div class="card-head"><h3>{{ icon('send') }} Отправка (планировщик)</h3></div>
+        <div class="form-grid">
+            <label class="field"><span>Попыток отправки</span>
+                <input type="number" name="send_attempts" min="1" max="10" value="{{ f.send_attempts }}">
+                <em class="field-hint">До перевода поста в «Ошибка»</em></label>
+            <label class="field"><span>Пауза между постами, сек</span>
+                <input type="number" name="send_throttle" step="0.1" min="0.3" max="120" value="{{ f.send_throttle }}">
+                <em class="field-hint">Защита от лимитов Telegram (429)</em></label>
+            <label class="field"><span>Пауза при сбойной сети, сек</span>
+                <input type="number" name="uncertain_delay" step="0.5" min="1" max="600" value="{{ f.uncertain_delay }}">
+                <em class="field-hint">Один осторожный ретрай вместо трёх — защита от дублей</em></label>
+            <label class="field"><span>Порог уведомлений об ошибках</span>
+                <input type="number" name="notify_threshold" min="0" max="1000" value="{{ notify_threshold }}">
+                <em class="field-hint">Присылать дайджест ошибок в Telegram</em></label>
+        </div>
+    </div>
+
+    <div class="card">
+        <div class="card-head"><h3>{{ icon('copy') }} Дубликаты</h3></div>
+        <div class="form-grid form-grid-toggles">
+            <label class="switch"><input type="checkbox" name="phash_enabled" value="on" {% if phash_enabled %}checked{% endif %}><span>Визуальная дедупликация (pHash)</span></label>
+            <label class="field"><span>Порог похожести</span>
+                <input type="number" name="phash_distance" min="0" max="32" value="{{ f.phash_distance }}">
+                <em class="field-hint">0 — точное совпадение, 5 — «похожие» (рекомендуется)</em></label>
+        </div>
+    </div>
+
+    <div class="card">
+        <div class="card-head"><h3>{{ icon('folder') }} Файлы и приём</h3></div>
+        <div class="form-grid form-grid-toggles">
+            <label class="switch" title="Удалять файл с диска сразу после успешной отправки (кроме локальных файлов пользователя)">
+                <input type="checkbox" name="auto_delete_sent_files" value="on" {% if auto_delete_files %}checked{% endif %}>
+                <span>Автоочистка файлов после отправки</span></label>
+            <label class="switch" title="Для видео/картинок из лички спрашивать «нужна обработка?»">
+                <input type="checkbox" name="ask_video_processing_dm" value="on" {% if ask_video_dm %}checked{% endif %}>
+                <span>Спрашивать про обработку в ЛС</span></label>
+            <label class="field"><span>Автоперезапуск контейнера, ч</span>
+                <input type="number" name="restart_interval_hours" min="0" max="168" value="{{ restart_hours }}">
+                <em class="field-hint">0 — не перезапускать</em></label>
+        </div>
+    </div>
+
+    <div class="settings-actions">
+        <button type="submit" class="btn btn-primary">{{ icon('check') }} Сохранить настройки</button>
+        <span class="muted small">Значения применяются сразу — перезапуск не нужен.</span>
+    </div>
+</form>
+
+<div class="card settings-ytdlp">
+    <div class="card-head"><h3>{{ icon('zap') }} yt-dlp (видео из X.com)</h3></div>
+    <p class="muted small">X.com часто меняет API — если видео из твитов перестали скачиваться, обновите yt-dlp. Обновление применяется к следующему скачиванию, без перезапуска бота.</p>
+    <form method="post" action="/action/settings/update-ytdlp">
+        {{ m.back_field('/settings') }}
+        <button type="submit" class="btn btn-secondary btn-sm">{{ icon('refresh') }} Обновить yt-dlp</button>
+    </form>
+</div>
+
+<div class="card settings-about">
+    <div class="card-head"><h3>{{ icon('info') }} Об интерфейсе v2</h3></div>
+    <ul class="about-list">
+        <li>Новая версия работает <b>параллельно</b> со старой — вся логика бота осталась в старом приложении, v2 только читает базу и передаёт ему действия.</li>
+        <li>«Входящие», «Посты» и «Архив» объединены в одну страницу <a class="link" href="/posts">Посты</a> с вкладками.</li>
+        <li>Кнопка «Старая версия» вверху всегда ведёт в прежний интерфейс (порт 8000).</li>
+    </ul>
+</div>
+{% endblock %}

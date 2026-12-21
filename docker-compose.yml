@@ -108,5 +108,56 @@ services:
         reservations:
           memory: 512M
 
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Веб-интерфейс v2 (порт 8002) — работает ПАРАЛЛЕЛЬНО со старым (8000).
+  #
+  # Архитектура (app/web_v2/, файлы полностью отдельны от app/web/):
+  #   • чтение — напрямую из data/bot.db (read-only: PRAGMA query_only);
+  #   • ВСЕ изменения — проксируются в сервис bot (http://bot:8000, Basic Auth
+  #     c тем же SECRET_TOKEN), поэтому единственный писатель SQLite и вся
+  #     логика scheduler/worker/ffmpeg остаются в старом приложении;
+  #   • media/ffmpeg-кадры/live-прогресс — тоже через прокси к боту.
+  #
+  # Образ ТОТ ЖЕ, что и у bot (тот же Dockerfile): web_v2 лежит внутри app/
+  # и попадает в образ через «COPY app ./app» — отдельного билда нет, поэтому
+  # автодеплой (push в main → compose up --build) подхватывает сервис автоматически.
+  # web_v2 не импортирует ничего из app.* — изолированный код.
+  # ─────────────────────────────────────────────────────────────────────────────
+  web-v2:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    restart: always
+    depends_on:
+      bot:
+        condition: service_started
+    env_file:
+      - .env
+    command: ["python", "-m", "uvicorn", "app.web_v2.main:app", "--host", "0.0.0.0", "--port", "8002"]
+    volumes:
+      # БД — только чтение (query_only); монтируем rw, чтобы SQLite мог
+      # читать WAL/SHM-файлы, создаваемые процессом бота.
+      - ./data:/app/data
+    ports:
+      - "8002:8002"     # веб-интерфейс v2 (как 8000, но новая версия)
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Healthcheck из образа бота стучится на :8000 — для v2 проверяем свой /healthz
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8002/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+        reservations:
+          memory: 128M
+
 volumes:
   bot-api-data:

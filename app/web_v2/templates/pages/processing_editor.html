@@ -1,0 +1,342 @@
+{% extends 'base.html' %}
+{% import 'partials/macros.html' as m with context %}
+
+{% block content %}
+<div class="page-head">
+    <div class="page-head-text">
+        <a class="crumb" href="/processing">{{ icon('arrow_left') }} Обработка</a>
+        <h2>Пост #{{ post.id }}
+            <span class="badge pst-{{ post.processing_status or 'pending' }}" id="pstatus-badge">{{ {'awaiting_decision':'Ждёт ответа в ТГ','pending':'Ждёт обработки','processing':'Обрабатывается','processed':'Обработано','failed':'Ошибка','skipped':'Без обработки'}.get(post.processing_status, '—') }}</span>
+        </h2>
+        <p class="page-sub">
+            {{ ft_label(post.file_type) }}{% if post.file_size %} · {{ fmt_size(post.file_size) }}{% endif %}
+            {% if queue %} · очередь «{{ queue.name }}»{% else %} · Входящие{% endif %}
+        </p>
+    </div>
+    <div class="page-head-actions">
+        <form method="post" action="/action/processing/{{ post.id }}/skip"
+              data-confirm="Отправить пост в очередь БЕЗ обработки?">
+            {{ m.back_field('/processing/' ~ post.id|string) }}
+            <button type="submit" class="btn btn-secondary btn-sm">{{ icon('send') }} Без обработки</button>
+        </form>
+        <form method="post" action="/action/processing/{{ post.id }}/unmark"
+              data-confirm="Снять флаг обработки и скрыть пост со страницы «Обработка»?">
+            {{ m.back_field('/processing') }}
+            <button type="submit" class="btn btn-ghost btn-sm">{{ icon('x') }} Снять флаг</button>
+        </form>
+    </div>
+</div>
+
+<div class="editor-grid" data-post="{{ post.id }}" data-is-image="{{ 1 if is_image else 0 }}">
+    <div class="card editor-view">
+        <div class="card-head">
+            <h3>{{ icon('film') }} <span id="view-title">Редактор зон</span></h3>
+            <div class="frame-tabs" id="frame-tabs"></div>
+        </div>
+        <div class="editor-canvas-wrap" id="canvas-wrap">
+            <img id="frame-img" alt="Кадр видео" draggable="false">
+            <canvas id="zone-canvas"></canvas>
+            <div class="editor-empty" id="editor-empty">
+                {{ icon('download') }}
+                <p>Файл ещё не скачан.</p>
+                <form method="post" action="/action/processing/{{ post.id }}/fetch">
+                    {{ m.back_field('/processing/' ~ post.id|string) }}
+                    <button type="submit" class="btn btn-primary btn-sm">{{ icon('download') }} Скачать файл из Telegram</button>
+                </form>
+            </div>
+        </div>
+        <div class="video-wrap" id="video-wrap" hidden>
+            <video id="video-player" controls preload="metadata" src="/px/processing/{{ post.id }}/file"></video>
+        </div>
+        <div class="probe-line muted" id="probe-line"></div>
+    </div>
+
+    <div class="card editor-controls">
+        <div class="card-head"><h3>{{ icon('scissors') }} Настройки</h3></div>
+        <form method="post" action="/action/processing/{{ post.id }}/process" id="process-form">
+            {{ m.back_field('/processing/' ~ post.id|string) }}
+            <div class="ctl-group">
+                <div class="ctl-title">Обрезка (кроп), пиксели</div>
+                <div class="crop-grid">
+                    <label>Слева<input type="number" name="crop_left" id="crop-left" min="0" step="1" value="{{ config.crop.left if config.crop else 0 }}"></label>
+                    <label>Справа<input type="number" name="crop_right" id="crop-right" min="0" step="1" value="{{ config.crop.right if config.crop else 0 }}"></label>
+                    <label>Сверху<input type="number" name="crop_top" id="crop-top" min="0" step="1" value="{{ config.crop.top if config.crop else 0 }}"></label>
+                    <label>Снизу<input type="number" name="crop_bottom" id="crop-bottom" min="0" step="1" value="{{ config.crop.bottom if config.crop else 0 }}"></label>
+                </div>
+                <div class="muted small">Как обрезать: <span id="crop-hint">не задано</span></div>
+            </div>
+
+            <div class="ctl-group">
+                <div class="ctl-title">Зоны замазывания</div>
+                <div class="zone-tools">
+                    <label class="chip on"><input type="radio" name="zone-mode" value="blur" checked><span>Размытие</span></label>
+                    <label class="chip"><input type="radio" name="zone-mode" value="color"><span>Цветом</span></label>
+                    <input type="color" name="zone-color" value="#000000" class="color-input" title="Цвет замазывания">
+                </div>
+                <div class="muted small">Нарисуйте прямоугольник прямо на кадре — туда, где нужно замазать водяной знак.</div>
+                <div class="zones-list" id="zones-list"></div>
+                <input type="hidden" name="zones" id="zones-json" value="{{ (config.zones or []) | tojson }}">
+            </div>
+
+            <div class="ctl-group">
+                <div class="ctl-title">Качество</div>
+                <select name="quality" id="quality">
+                    <option value="max" {% if not config.quality or config.quality == 'max' %}selected{% endif %}>Максимальное — почти без потерь</option>
+                    <option value="medium" {% if config.quality == 'medium' %}selected{% endif %}>Чуть сжать — файл заметно меньше</option>
+                    <option value="small" {% if config.quality == 'small' %}selected{% endif %}>Сильно сжать — быстрая загрузка</option>
+                </select>
+            </div>
+
+            <label class="switch"><input type="checkbox" name="keep_original" value="1" {% if config.keep_original is not defined or config.keep_original %}checked{% endif %}><span>Сохранить оригинал на диске</span></label>
+
+            <div class="ctl-actions">
+                <button type="submit" class="btn btn-primary" id="process-btn">{{ icon('play') }} Запустить обработку</button>
+                <span class="muted small" id="process-hint"></span>
+            </div>
+        </form>
+
+        <div class="ctl-group" id="status-group">
+            <div class="ctl-title">Статус</div>
+            <div class="muted small" id="proc-status-line">—</div>
+            <div class="progress progress-lg" id="proc-progress"><div class="progress-bar"></div><span class="progress-label"></span></div>
+            <div class="post-error" id="proc-error" hidden></div>
+            <form method="post" action="/action/processing/{{ post.id }}/retry" id="retry-form" hidden>
+                {{ m.back_field('/processing/' ~ post.id|string) }}
+                <button type="submit" class="btn btn-secondary btn-sm">{{ icon('refresh') }} Обработать заново</button>
+            </form>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+    "use strict";
+    var postId = {{ post.id }};
+    var isImage = {{ 1 if is_image else 0 }};
+    var img = document.getElementById("frame-img");
+    var canvas = document.getElementById("zone-canvas");
+    var ctx = canvas.getContext("2d");
+    var wrap = document.getElementById("canvas-wrap");
+    var emptyBox = document.getElementById("editor-empty");
+    var tabsBox = document.getElementById("frame-tabs");
+    var zonesInput = document.getElementById("zones-json");
+    var zonesList = document.getElementById("zones-list");
+    var videoWrap = document.getElementById("video-wrap");
+    var frameIdx = 0;
+    var hasFile = false;
+    var zones = [];
+    try { zones = JSON.parse(zonesInput.value) || []; } catch (e) { zones = []; }
+
+    function zoneMode() {
+        var el = document.querySelector('input[name="zone-mode"]:checked');
+        return el ? el.value : "blur";
+    }
+    function zoneColor() { return document.querySelector('input[name="zone-color"]').value; }
+
+    // ---------- отрисовка ----------
+    function resizeCanvas() {
+        var r = img.getBoundingClientRect();
+        if (!r.width || !img.src) return;
+        canvas.width = r.width; canvas.height = r.height;
+        canvas.style.width = r.width + "px"; canvas.style.height = r.height + "px";
+        draw();
+    }
+    function draw() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        zones.forEach(function (z, i) {
+            var x = z.x * canvas.width, y = z.y * canvas.height;
+            var w = z.w * canvas.width, h = z.h * canvas.height;
+            ctx.fillStyle = z.mode === "color" ? (z.color || "#000") + "cc" : "rgba(79,70,229,0.35)";
+            ctx.fillRect(x, y, w, h);
+            ctx.strokeStyle = "#4F46E5"; ctx.lineWidth = 2;
+            ctx.strokeRect(x, y, w, h);
+            ctx.fillStyle = "#fff"; ctx.font = "11px system-ui";
+            ctx.fillText(String(i + 1), x + 4, y + 14);
+        });
+        if (drawing) {
+            var x = Math.min(drawing.x0, drawing.x1) * canvas.width;
+            var y = Math.min(drawing.y0, drawing.y1) * canvas.height;
+            ctx.fillStyle = "rgba(79,70,229,0.25)";
+            ctx.fillRect(x, y, Math.abs(drawing.x1 - drawing.x0) * canvas.width, Math.abs(drawing.y1 - drawing.y0) * canvas.height);
+        }
+    }
+    function renderZones() {
+        zonesList.innerHTML = "";
+        zones.forEach(function (z, i) {
+            var row = document.createElement("div");
+            row.className = "zone-item";
+            row.innerHTML = "<b>#" + (i + 1) + "</b> " + Math.round(z.w * 100) + "×" + Math.round(z.h * 100) + "%"
+                + (z.mode === "color" ? " · цвет" : " · блюр");
+            var del = document.createElement("button");
+            del.type = "button"; del.className = "icon-btn danger"; del.innerHTML = window.TG2.icon("x");
+            del.title = "Удалить зону";
+            del.onclick = function () { zones.splice(i, 1); sync(); };
+            row.appendChild(del);
+            zonesList.appendChild(row);
+        });
+        zonesInput.value = JSON.stringify(zones);
+        draw();
+    }
+    function sync() { renderZones(); updateCropHint(); }
+
+    // ---------- рисование мышью ----------
+    var drawing = null;
+    canvas.addEventListener("pointerdown", function (e) {
+        if (!hasFile) return;
+        var r = canvas.getBoundingClientRect();
+        drawing = {
+            x0: (e.clientX - r.left) / r.width,
+            y0: (e.clientY - r.top) / r.height,
+            x1: (e.clientX - r.left) / r.width,
+            y1: (e.clientY - r.top) / r.height,
+        };
+        canvas.setPointerCapture(e.pointerId);
+    });
+    canvas.addEventListener("pointermove", function (e) {
+        if (!drawing) return;
+        var r = canvas.getBoundingClientRect();
+        drawing.x1 = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+        drawing.y1 = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+        draw();
+    });
+    canvas.addEventListener("pointerup", function () {
+        if (!drawing) return;
+        var x = Math.min(drawing.x0, drawing.x1), y = Math.min(drawing.y0, drawing.y1);
+        var w = Math.abs(drawing.x1 - drawing.x0), h = Math.abs(drawing.y1 - drawing.y0);
+        drawing = null;
+        if (w > 0.015 && h > 0.015 && zones.length < 12) {
+            zones.push({
+                x: +x.toFixed(4), y: +y.toFixed(4), w: +w.toFixed(4), h: +h.toFixed(4),
+                mode: zoneMode(), color: zoneMode() === "color" ? zoneColor() : null,
+            });
+            sync();
+        } else { draw(); }
+    });
+    window.addEventListener("resize", resizeCanvas);
+    img.addEventListener("load", resizeCanvas);
+
+    // ---------- кадры ----------
+    function buildFrames() {
+        tabsBox.innerHTML = "";
+        if (!hasFile) return;
+        var n = isImage ? 1 : 4;
+        if (!isImage) {
+            var vtab = document.createElement("button");
+            vtab.type = "button"; vtab.className = "frame-tab video-tab"; vtab.textContent = "▶ Видео";
+            vtab.onclick = function () {
+                videoWrap.hidden = false; wrap.style.display = "none";
+                setActive(vtab);
+            };
+            tabsBox.appendChild(vtab);
+        }
+        for (var i = 0; i < n; i++) {
+            (function (idx) {
+                var b = document.createElement("button");
+                b.type = "button"; b.className = "frame-tab";
+                b.textContent = isImage ? "Картинка" : "Кадр " + (idx + 1);
+                b.onclick = function () {
+                    frameIdx = idx;
+                    img.src = "/px/processing/" + postId + "/frame/" + idx;
+                    videoWrap.hidden = true; wrap.style.display = "";
+                    setActive(b);
+                };
+                tabsBox.appendChild(b);
+                if (idx === 0) { b.classList.add("active"); img.src = "/px/processing/" + postId + "/frame/0"; }
+            })(i);
+        }
+        function setActive(el) {
+            tabsBox.querySelectorAll(".frame-tab").forEach(function (t) { t.classList.remove("active"); });
+            el.classList.add("active");
+        }
+    }
+
+    // ---------- кроп-подсказка ----------
+    function updateCropHint() {
+        var l = +document.getElementById("crop-left").value || 0;
+        var r = +document.getElementById("crop-right").value || 0;
+        var t = +document.getElementById("crop-top").value || 0;
+        var b = +document.getElementById("crop-bottom").value || 0;
+        var el = document.getElementById("crop-hint");
+        el.textContent = (l || r || t || b)
+            ? ("срезать " + [l && l + "px слева", r && r + "px справа", t && t + "px сверху", b && b + "px снизу"].filter(Boolean).join(", "))
+            : "не задано";
+    }
+    ["crop-left", "crop-right", "crop-top", "crop-bottom"].forEach(function (id) {
+        document.getElementById(id).addEventListener("input", updateCropHint);
+    });
+
+    // ---------- статус / прогресс (поллинг) ----------
+    var badge = document.getElementById("pstatus-badge");
+    var progress = document.getElementById("proc-progress");
+    var pbar = progress.querySelector(".progress-bar");
+    var plabel = progress.querySelector(".progress-label");
+    var procError = document.getElementById("proc-error");
+    var retryForm = document.getElementById("retry-form");
+    var processBtn = document.getElementById("process-btn");
+    var STATUSES = {
+        awaiting_decision: "Ждёт ответа в ТГ", pending: "Ждёт обработки", processing: "Обрабатывается",
+        processed: "Обработано", failed: "Ошибка", skipped: "Без обработки",
+    };
+
+    function applyStatus(data) {
+        hasFile = !!data.has_file;
+        emptyBox.hidden = hasFile;
+        wrap.style.display = hasFile ? "" : "none";
+        if (!hasFile && !isImage) videoWrap.hidden = true;
+        if (hasFile && !tabsBox.childElementCount) buildFrames();
+        badge.textContent = STATUSES[data.status] || data.status || "—";
+        badge.className = "badge pst-" + (data.status || "pending");
+        var running = !!data.running;
+        processBtn.disabled = running || !hasFile;
+        document.getElementById("process-hint").textContent =
+            running ? "Идёт обработка…" : (!hasFile ? "Сначала скачайте файл" : "");
+        retryForm.hidden = !(data.status === "failed" || data.status === "processed");
+
+        if (data.status === "failed" && data.error) {
+            procError.hidden = false; procError.textContent = "Ошибка: " + data.error;
+        } else { procError.hidden = true; }
+
+        var pr = data.progress;
+        if (pr && running && pr.percent != null) {
+            progress.hidden = false;
+            pbar.style.width = Math.min(100, pr.percent) + "%";
+            plabel.textContent = (pr.phase ? pr.phase + " · " : "") + Math.round(pr.percent) + "%"
+                + (pr.frame && pr.total_frames ? " (" + pr.frame + "/" + pr.total_frames + " кадров)" : "");
+        } else if (running) {
+            progress.hidden = false; pbar.style.width = "100%"; plabel.textContent = "Обработка…";
+        } else {
+            progress.hidden = true;
+        }
+    }
+
+    async function poll() {
+        try {
+            var r = await fetch("/api/processing/" + postId + "/status");
+            if (r.ok) applyStatus(await r.json());
+        } catch (e) { /* сеть — молча */ }
+    }
+    poll();
+    var pollTimer = setInterval(poll, 2000);
+
+    // probe — метаданные (после появления файла)
+    async function probeOnce() {
+        try {
+            var r = await fetch("/api/processing/" + postId + "/probe");
+            if (!r.ok) return;
+            var p = await r.json();
+            var bits = [];
+            if (p.width && p.height) bits.push(p.width + "×" + p.height);
+            if (p.duration) bits.push(p.duration + " сек");
+            document.getElementById("probe-line").textContent = bits.join(" · ");
+        } catch (e) { /* нет файла — ок */ }
+    }
+    var probeTried = false;
+    setInterval(function () { if (hasFile && !probeTried) { probeTried = true; probeOnce(); } }, 500);
+
+    renderZones();
+    updateCropHint();
+})();
+</script>
+{% endblock %}

@@ -1,0 +1,93 @@
+{# Общие макросы v2 #}
+
+{% macro status_badge(status) -%}
+<span class="badge st-{{ status }}">{{ status_label(status) }}</span>
+{%- endmacro %}
+
+{% macro pstatus_badge(status) -%}
+{% set map = {
+    'awaiting_decision': 'Ждёт ответа в ТГ',
+    'pending': 'Ждёт обработки',
+    'processing': 'Обрабатывается',
+    'processed': 'Обработано',
+    'failed': 'Ошибка',
+    'skipped': 'Без обработки',
+} %}
+<span class="badge pst-{{ status or 'pending' }}">{{ map.get(status, status or '—') }}</span>
+{%- endmacro %}
+
+{% macro ft_badge(post) -%}
+<span class="ft" title="{{ ft_label(post.file_type) }}{% if post.file_size %} · {{ fmt_size(post.file_size) }}{% endif %}">
+    {% if post.file_type == 'photo' %}{{ icon('image') }}
+    {%- elif post.file_type == 'video' %}{{ icon('video') }}
+    {%- elif post.file_type == 'gif' %}{{ icon('zap') }}
+    {%- else %}{{ icon('file') }}{% endif %}
+    <span class="ft-label">{{ ft_label(post.file_type) }}</span>
+</span>
+{%- endmacro %}
+
+{% macro source_badge(post) -%}
+<span class="src" title="Источник: {{ post.source_key }}">
+    {% if post.source_key in ('gelbooru', 'danbooru', 'safebooru') %}{{ icon('cloud') }}
+    {%- elif post.source_key == 'x.com' %}{{ icon('hash') }}
+    {%- elif post.source_key == 'telegram' %}{{ icon('send') }}
+    {%- elif post.source_key == 'local_file' or post.source_key == '—' %}{{ icon('folder') }}
+    {%- else %}{{ icon('globe') }}{% endif %}
+    <span class="src-label">{{ post.source_key }}</span>
+</span>
+{%- endmacro %}
+
+{% macro thumb(post, size='md') -%}
+{% if post.preview %}
+    {% if post.preview.video %}
+        <span class="thumb thumb-video {{ 'thumb-' ~ size }}" data-fallback="video">
+            {{ icon('play') }}
+            <video preload="metadata" muted playsinline src="{{ post.preview.url }}" onerror="TG2.thumbFail(this)"></video>
+        </span>
+    {% else %}
+        <span class="thumb {{ 'thumb-' ~ size }}" data-fallback="image">
+            <img loading="lazy" src="{{ post.preview.url }}" alt="" onerror="TG2.thumbFail(this)">
+        </span>
+    {% endif %}
+{% else %}
+    <span class="thumb thumb-empty {{ 'thumb-' ~ size }}">
+        {% if post.is_video %}{{ icon('video') }}{% else %}{{ icon('image') }}{% endif %}
+    </span>
+{% endif %}
+{%- endmacro %}
+
+{% macro pagination(items) -%}
+{% if items %}
+<nav class="pagination" aria-label="Страницы">
+    {% for p in items %}
+        {% if p.ellipsis %}<span class="pg-ellipsis">…</span>
+        {% elif p.current %}<span class="pg current" aria-current="page">{{ p.page }}</span>
+        {% else %}<a class="pg" href="{{ p.href }}">{{ p.page }}</a>{% endif %}
+    {% endfor %}
+</nav>
+{% endif %}
+{%- endmacro %}
+
+{% macro empty_state(icon_name, title, hint='', cta_label='', cta_href='') -%}
+<div class="empty">
+    <div class="empty-icon">{{ icon(icon_name) }}</div>
+    <div class="empty-title">{{ title }}</div>
+    {% if hint %}<div class="empty-hint">{{ hint }}</div>{% endif %}
+    {% if cta_label %}<a class="btn btn-primary btn-sm" href="{{ cta_href }}">{{ cta_label }}</a>{% endif %}
+</div>
+{%- endmacro %}
+
+{% macro queue_options(queues, selected=none, allow_inbox=false) -%}
+{% if allow_inbox %}<option value="0" {% if selected == 0 or selected is none %}selected{% endif %}>Входящие (без очереди)</option>{% endif %}
+{% for q in queues %}
+    <option value="{{ q.id }}" {% if selected == q.id %}selected{% endif %}>
+        {{ q.name }} — {{ q.channel_name or 'без канала' }}{% if not q.is_active %} (пауза){% endif %}
+    </option>
+{% endfor %}
+{%- endmacro %}
+
+{% macro dt_local(value) -%}{{ (value or '')[:16] | replace(' ', 'T') }}{%- endmacro %}
+
+{% macro back_field(back) -%}<input type="hidden" name="back" value="{{ back }}">{%- endmacro %}
+
+{% macro modal_opener_label() %}Открыть диалог{% endmacro %}

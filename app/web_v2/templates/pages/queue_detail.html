@@ -1,0 +1,57 @@
+{% extends 'base.html' %}
+{% import 'partials/macros.html' as m with context %}
+
+{% block content %}
+<div class="page-head">
+    <div class="page-head-text">
+        <a class="crumb" href="/queues">{{ icon('arrow_left') }} Очереди</a>
+        <h2>{{ queue.name }}
+            {% if not queue.is_active %}<span class="badge st-paused">на паузе</span>{% endif %}
+        </h2>
+        <p class="page-sub">
+            {{ queue.channel_name or 'канал удалён' }}{% if queue.channel_username %} · @{{ queue.channel_username }}{% endif %}
+            · интервал {{ queue.interval_minutes }} мин
+            {% if queue.daily_window_start %} · окно {{ queue.daily_window_start }}–{{ queue.daily_window_end }}{% endif %}
+        </p>
+    </div>
+    <div class="page-head-actions">
+        <form method="post" action="/action/queues/{{ queue.id }}/toggle">
+            {{ m.back_field(back_url) }}
+            {% if queue.is_active %}
+            <button type="submit" class="btn btn-secondary btn-sm">{{ icon('pause') }} Пауза</button>
+            {% else %}
+            <button type="submit" class="btn btn-primary btn-sm">{{ icon('play') }} Запустить</button>
+            {% endif %}
+        </form>
+        <button type="button" class="btn btn-secondary btn-sm" data-dialog-open="dlg-queue-edit">{{ icon('pencil') }} Изменить</button>
+        <form method="post" action="/action/queues/{{ queue.id }}/delete"
+              data-confirm="Удалить очередь «{{ queue.name }}»? Отправленные посты будут удалены, остальные — перенесены во Входящие.">
+            {{ m.back_field(back_url) }}
+            <button type="submit" class="btn btn-danger btn-sm">{{ icon('trash') }} Удалить</button>
+        </form>
+    </div>
+</div>
+
+<div class="stat-strip">
+    <div class="stat-mini"><span class="stat-mini-num">{{ queue_stats.pending_count or 0 }}</span><span>ждут отправки</span></div>
+    <div class="stat-mini {% if queue_stats.failed_count %}is-danger{% endif %}"><span class="stat-mini-num">{{ queue_stats.failed_count or 0 }}</span><span>с ошибками</span></div>
+    <div class="stat-mini"><span class="stat-mini-num">{{ queue_stats.sent_count or 0 }}</span><span>отправлено</span></div>
+    <div class="stat-mini"><span class="stat-mini-num">{{ queue.interval_minutes }}<small>мин</small></span><span>интервал</span></div>
+    {% if queue.signature_template %}<div class="stat-mini is-wide"><span class="stat-mini-sign">{{ icon('pencil') }} подпись: {{ queue.signature_template | truncate(40) }}</span></div>{% endif %}
+</div>
+
+{% include 'partials/posts_table.html' %}
+
+<dialog class="dlg dlg-lg" id="dlg-queue-edit">
+    <form method="post" action="/action/queues/{{ queue.id }}/edit">
+        {{ m.back_field(back_url) }}
+        <h3 class="dlg-title">{{ icon('pencil') }} Настройки очереди</h3>
+        {% set q = queue %}{% set channels = channels %}
+        {% include 'partials/queue_form_fields.html' %}
+        <div class="dlg-actions">
+            <button type="button" class="btn btn-secondary" data-close>Отмена</button>
+            <button type="submit" class="btn btn-primary">Сохранить</button>
+        </div>
+    </form>
+</dialog>
+{% endblock %}

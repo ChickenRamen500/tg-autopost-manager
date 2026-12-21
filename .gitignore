@@ -31,3 +31,6 @@ Thumbs.db
 *.db-wal
 *.log
 DOCS/AI_AGENT_GUIDE.md
+
+# Кадры видео для редактора обработки (runtime, генерирует бот)
+data/frames/

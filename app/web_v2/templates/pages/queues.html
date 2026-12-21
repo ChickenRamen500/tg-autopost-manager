@@ -1,0 +1,84 @@
+{% extends 'base.html' %}
+{% import 'partials/macros.html' as m with context %}
+
+{% block content %}
+<div class="page-head">
+    <div class="page-head-text">
+        <h2>Очереди</h2>
+        <p class="page-sub">Каждая очередь публикует посты в свой канал по расписанию</p>
+    </div>
+    <div class="page-head-actions">
+        <button type="button" class="btn btn-primary btn-sm" data-dialog-open="dlg-queue-create">{{ icon('plus') }} Новая очередь</button>
+    </div>
+</div>
+
+{% if queues %}
+<div class="cards-grid">
+    {% for q in queues %}
+    <div class="card queue-card {% if not q.is_active %}is-paused{% endif %}">
+        <div class="queue-card-head">
+            <a class="queue-name" href="/queues/{{ q.id }}">{{ q.name }}</a>
+            {% if q.is_active %}
+                <span class="badge st-sent">активна</span>
+            {% else %}
+                <span class="badge st-paused">пауза</span>
+            {% endif %}
+        </div>
+        <div class="queue-card-body">
+            <div class="queue-meta">
+                {{ icon('broadcast') }} {{ q.channel_name or 'канал удалён' }}{% if q.channel_username %} <span class="muted">@{{ q.channel_username }}</span>{% endif %}
+            </div>
+            <div class="queue-meta">
+                {{ icon('clock') }} каждые {{ q.interval_minutes }} мин
+                {% if q.daily_window_start %} · окно {{ q.daily_window_start }}–{{ q.daily_window_end }}{% endif %}
+                {% if q.group_albums %} · альбомы{% endif %}
+                {% if q.shuffle_enabled %} · перемешивание{% endif %}
+            </div>
+        </div>
+        <div class="queue-card-stats">
+            <span><b>{{ q.pending_count }}</b> ждут</span>
+            <span><b>{{ q.sent_count }}</b> отправлено</span>
+            <span class="{% if q.failed_count %}text-danger{% endif %}"><b>{{ q.failed_count }}</b> ошибки</span>
+        </div>
+        <div class="queue-card-actions">
+            <form method="post" action="/action/queues/{{ q.id }}/toggle">
+                {{ m.back_field('/queues') }}
+                <button type="submit" class="btn btn-secondary btn-sm">
+                    {% if q.is_active %}{{ icon('pause') }} Пауза{% else %}{{ icon('play') }} Запустить{% endif %}
+                </button>
+            </form>
+            <a class="btn btn-ghost btn-sm" href="/queues/{{ q.id }}">{{ icon('eye') }} Открыть</a>
+            <form method="post" action="/action/queues/{{ q.id }}/delete"
+                  data-confirm="Удалить очередь «{{ q.name }}»? Отправленные посты будут удалены, остальные — перенесены во Входящие.">
+                {{ m.back_field('/queues') }}
+                <button type="submit" class="btn btn-ghost btn-sm danger">{{ icon('trash') }}</button>
+            </form>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+{% else %}
+{{ m.empty_state('layers', 'Очередей пока нет',
+    'Очередь = канал + расписание. Создайте первую очередь, чтобы бот начал публиковать контент.',
+    '', '') }}
+<div class="center-wrap">
+    <button type="button" class="btn btn-primary" data-dialog-open="dlg-queue-create">{{ icon('plus') }} Создать очередь</button>
+</div>
+{% endif %}
+
+<dialog class="dlg dlg-lg" id="dlg-queue-create">
+    <form method="post" action="/action/queues/create">
+        {{ m.back_field('/queues') }}
+        <h3 class="dlg-title">{{ icon('plus') }} Новая очередь</h3>
+        {% set q = none %}
+        {% include 'partials/queue_form_fields.html' %}
+        <div class="dlg-actions">
+            <button type="button" class="btn btn-secondary" data-close>Отмена</button>
+            <button type="submit" class="btn btn-primary" {% if not channels %}disabled{% endif %}>Создать</button>
+        </div>
+        {% if not channels %}
+        <p class="dlg-note">{{ icon('alert') }} Сначала добавьте канал на странице «Каналы».</p>
+        {% endif %}
+    </form>
+</dialog>
+{% endblock %}

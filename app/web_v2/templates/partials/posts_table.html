@@ -1,0 +1,302 @@
+{# Таблица постов с фильтрами, чипами статусов, bulk-панелью и диалогами.
+   Используется страницами «Посты» (все вкладки) и «Очередь» (детали).
+
+   Ожидает контекст из routes_pages._posts_page():
+   items/sections, grouped, queues, tabs/tab, status_chips, q, group*,
+   sort*, pagination, total, back_url, tab_counts ...
+#}
+{% import 'partials/macros.html' as m with context %}
+
+{# ---------- Панель фильтров ---------- #}
+<form class="filters" method="get" action="{{ back_url.split('?')[0] }}" id="filters-form" data-autosubmit>
+    {% if tab %}<input type="hidden" name="tab" value="{{ tab }}">{% endif %}
+    <div class="filters-row">
+        {% if tabs %}
+        <div class="tabs" role="tablist">
+            {% for key, label in tabs %}
+                <a class="tab {% if tab == key %}active{% endif %}" role="tab"
+                   href="/posts?tab={{ key }}">{{ label }}{% if tab_counts.get(key) %} <span class="tab-count">{{ tab_counts[key] }}</span>{% endif %}</a>
+            {% endfor %}
+        </div>
+        {% endif %}
+    </div>
+    <div class="filters-row">
+        <div class="chips" role="group" aria-label="Статусы">
+            {% for chip in status_chips %}
+            <label class="chip {% if chip.active %}on{% endif %}" title="Показать посты: {{ chip.label }}">
+                <input type="checkbox" name="status" value="{{ chip.value }}" {% if chip.active %}checked{% endif %}>
+                <span>{{ chip.label }}</span><span class="chip-count">{{ chip.count }}</span>
+            </label>
+            {% endfor %}
+            {% if status_chips and not eff_statuses %}<span class="chips-hint">показаны все статусы</span>{% endif %}
+        </div>
+        <div class="filters-tools">
+            <div class="search-inline">
+                {{ icon('search') }}
+                <input type="search" name="q" value="{{ q }}" placeholder="Поиск: подпись, теги, #id…">
+            </div>
+            <select name="group" data-autosubmit title="Группировка">
+                <option value="">Без группировки</option>
+                {% for key, label in group_options %}
+                    <option value="{{ key }}" {% if group == key %}selected{% endif %}>Группировать {{ label }}</option>
+                {% endfor %}
+            </select>
+            <select name="sort" data-autosubmit title="Сортировка">
+                {% for key, label in sort_options %}
+                    <option value="{{ key }}" {% if sort == key %}selected{% endif %}>Сортировка {{ label }}</option>
+                {% endfor %}
+            </select>
+            <select name="dir" data-autosubmit title="Направление">
+                <option value="desc" {% if sdir == 'desc' %}selected{% endif %}>Сначала новые</option>
+                <option value="asc" {% if sdir == 'asc' %}selected{% endif %}>Сначала старые</option>
+            </select>
+            <button type="submit" class="btn btn-secondary btn-sm">{{ icon('filter') }}<span>Применить</span></button>
+            <a class="btn btn-ghost btn-sm" href="{{ back_url.split('?')[0] }}{% if tab %}?tab={{ tab }}{% endif %}">Сбросить</a>
+        </div>
+    </div>
+    {% if group and group_filter_items %}
+    <div class="filters-row group-filter">
+        <span class="gf-label">{{ icon('filter') }} Только группы:</span>
+        <div class="chips">
+            {% for it in group_filter_items %}
+            <label class="chip {% if it.checked %}on{% endif %}">
+                <input type="checkbox" name="grp" value="{{ it.value }}" {% if it.checked %}checked{% endif %}>
+                <span>{{ it.label }}</span><span class="chip-count">{{ it.count }}</span>
+            </label>
+            {% endfor %}
+        </div>
+    </div>
+    {% endif %}
+</form>
+
+{# ---------- Таблица ---------- #}
+{% if not items %}
+    {% if tab == 'inbox' %}
+        {{ m.empty_state('inbox', 'Входящие пусты',
+            'Пересылайте медиа боту в личные сообщения или добавляйте посты из источников — они появятся здесь.',
+            'Источники Gelbooru', '/gelbooru') }}
+    {% elif tab == 'errors' %}
+        {{ m.empty_state('check', 'Ошибок нет', 'Все посты отправляются без ошибок.') }}
+    {% elif tab == 'dups' %}
+        {{ m.empty_state('copy', 'Дубликатов нет', 'Новых совпадений по содержимому не найдено.') }}
+    {% else %}
+        {{ m.empty_state('image', 'Постов не найдено',
+            'Измените фильтры или добавьте контент из источников.', 'Загрузить файлы', '/files') }}
+    {% endif %}
+{% else %}
+<div class="table-wrap">
+    <table class="table posts-table">
+        <thead>
+        <tr>
+            <th class="col-check"><input type="checkbox" id="check-all" aria-label="Выбрать все" data-bulk-master></th>
+            <th class="col-thumb"></th>
+            <th class="col-post">Пост</th>
+            <th class="col-type hide-md">Тип</th>
+            <th class="col-src hide-md">Источник</th>
+            <th class="col-queue hide-sm">Очередь</th>
+            <th class="col-status">Статус</th>
+            <th class="col-date hide-sm">Дата</th>
+            <th class="col-actions"></th>
+        </tr>
+        </thead>
+        {% for sec in sections %}
+        {% if sec.label %}
+        <tbody>
+        <tr class="section-row"><td colspan="9">{{ icon('chevron_right') }} {{ sec.label }} <span class="section-count">{{ sec['posts'] | length }}</span></td></tr>
+        </tbody>
+        {% endif %}
+        <tbody>
+        {% for item in sec['items'] %}
+            {% if grouped %}
+                {# строка-альбом #}
+                {% set g = item %}
+                {% set p = g.first %}
+                <tr>
+                    <td class="col-check"><input type="checkbox" class="js-bulk" value="{{ g.bulk_target }}"></td>
+                    <td class="col-thumb">
+                        <span class="thumb-stack">
+                            {% for pp in g.posts[:3] %}{{ m.thumb(pp, 'xs') }}{% endfor %}
+                            {% if g.count > 3 %}<span class="thumb thumb-empty thumb-xs stack-more">+{{ g.count - 3 }}</span>{% endif %}
+                        </span>
+                    </td>
+                    <td class="col-post">
+                        <div class="post-id">Альбом · {{ g.count }} {{ 'фото' if g.first.file_type == 'photo' else 'медиа' }}</div>
+                        {% if p.original_caption %}<div class="post-cap">{{ p.original_caption | truncate(80) }}</div>{% endif %}
+                        {% if p.retryable and g.retryable %}<div class="post-flags">{{ icon('info') }} нет файлов — доступна перекачка</div>{% endif %}
+                    </td>
+                    <td class="col-type hide-md">{{ m.ft_badge(p) }}</td>
+                    <td class="col-src hide-md">{{ m.source_badge(p) }}</td>
+                    <td class="col-queue hide-sm">{% if p.queue_id and queues_by_id.get(p.queue_id) %}<span class="q-badge">{{ queues_by_id[p.queue_id].name }}</span>{% else %}<span class="q-badge q-inbox">Входящие</span>{% endif %}</td>
+                    <td class="col-status">{{ m.status_badge(p.status) }}</td>
+                    <td class="col-date hide-sm" title="Добавлен">{{ fmt_dt(p.created_at) }}</td>
+                    <td class="col-actions">
+                        <details class="menu">
+                            <summary class="icon-btn" title="Действия">{{ icon('more') }}</summary>
+                            <div class="menu-panel">
+                                <button type="button" class="menu-item" data-assign="{{ g.bulk_target }}">{{ icon('layers') }} Назначить в очередь…</button>
+                                {% if g.retryable %}
+                                <form method="post" action="/action/posts/bulk-retry">
+                                    {{ m.back_field(back_url) }}
+                                    <input type="hidden" name="targets" value="{{ g.bulk_target }}">
+                                    <button type="submit" class="menu-item">{{ icon('download') }} Повторить загрузку</button>
+                                </form>
+                                {% endif %}
+                                {% if p.preview %}<a class="menu-item" href="{{ p.preview.url }}" target="_blank" rel="noopener">{{ icon('eye') }} Открыть медиа</a>{% endif %}
+                                <div class="menu-sep"></div>
+                                <form method="post" action="/action/posts/bulk-delete" data-confirm="Удалить весь альбом ({{ g.count }} постов)? Действие необратимо.">
+                                    {{ m.back_field(back_url) }}
+                                    <input type="hidden" name="targets" value="{{ g.bulk_target }}">
+                                    <button type="submit" class="menu-item danger">{{ icon('trash') }} Удалить альбом</button>
+                                </form>
+                            </div>
+                        </details>
+                    </td>
+                </tr>
+            {% else %}
+                {# обычная строка-пост #}
+                {% set p = item %}
+                <tr>
+                    <td class="col-check"><input type="checkbox" class="js-bulk" value="{{ p.bulk_target }}"></td>
+                    <td class="col-thumb">{{ m.thumb(p) }}</td>
+                    <td class="col-post">
+                        <div class="post-id">#{{ p.id }}</div>
+                        {% if p.original_caption %}<div class="post-cap">{{ p.original_caption | truncate(80) }}</div>{% endif %}
+                        {% if p.status == 'failed' and p.last_error %}
+                            <div class="post-error" title="{{ p.last_error }}">{{ icon('alert') }} {{ p.last_error | truncate(60) }}</div>
+                        {% endif %}
+                        {% if p.duplicate_of %}
+                            <div class="post-dup">{{ icon('copy') }} похож на <a href="/posts?q={{ p.duplicate_of.id }}">#{{ p.duplicate_of.id }}</a></div>
+                        {% endif %}
+                        {% if p.needs_processing %}
+                            <div class="post-flags">{{ icon('film') }} {{ m.pstatus_badge(p.processing_status) }}</div>
+                        {% endif %}
+                    </td>
+                    <td class="col-type hide-md">{{ m.ft_badge(p) }}</td>
+                    <td class="col-src hide-md">{{ m.source_badge(p) }}</td>
+                    <td class="col-queue hide-sm">
+                        {% if p.queue_id and queues_by_id.get(p.queue_id) %}
+                            <span class="q-badge">{{ queues_by_id[p.queue_id].name }}</span>
+                        {% else %}<span class="q-badge q-inbox">Входящие</span>{% endif %}
+                    </td>
+                    <td class="col-status">
+                        {{ m.status_badge(p.status) }}
+                        {% if p.status == 'pending' and p.scheduled_time %}
+                            <div class="post-flags">{{ icon('clock') }} в {{ fmt_dt(p.scheduled_time) }}</div>
+                        {% endif %}
+                    </td>
+                    <td class="col-date hide-sm" title="Добавлен {{ fmt_dt(p.created_at, true) }}{% if p.sent_at %}, отправлен {{ fmt_dt(p.sent_at, true) }}{% endif %}">
+                        {{ fmt_dt(p.sent_at if (tab == 'sent' and p.sent_at) else p.created_at) }}
+                    </td>
+                    <td class="col-actions">
+                        <details class="menu">
+                            <summary class="icon-btn" title="Действия">{{ icon('more') }}</summary>
+                            <div class="menu-panel">
+                                <button type="button" class="menu-item" data-assign="{{ p.bulk_target }}">{{ icon('layers') }} Назначить в очередь…</button>
+                                {% if p.queue_id and p.status in ('pending', 'failed') %}
+                                <form method="post" action="/action/posts/{{ p.id }}/send_now">
+                                    {{ m.back_field(back_url) }}
+                                    <button type="submit" class="menu-item">{{ icon('send') }} {% if p.status == 'failed' %}Повторить отправку{% else %}Отправить сейчас{% endif %}</button>
+                                </form>
+                                {% endif %}
+                                {% if p.retryable %}
+                                <form method="post" action="/action/posts/{{ p.id }}/retry-download">
+                                    {{ m.back_field(back_url) }}
+                                    <button type="submit" class="menu-item">{{ icon('download') }} Повторить загрузку</button>
+                                </form>
+                                {% endif %}
+                                {% if p.preview %}<a class="menu-item" href="{{ p.preview.url }}" target="_blank" rel="noopener">{{ icon('eye') }} Открыть медиа</a>{% endif %}
+                                <button type="button" class="menu-item" data-status="{{ p.id }}" data-status-current="{{ p.status }}">{{ icon('refresh') }} Изменить статус…</button>
+                                <div class="menu-sep"></div>
+                                <form method="post" action="/action/posts/{{ p.id }}/delete" data-confirm="Удалить пост #{{ p.id }}{% if p.media_group_id %} (весь альбом){% endif %}? Действие необратимо.">
+                                    {{ m.back_field(back_url) }}
+                                    <button type="submit" class="menu-item danger">{{ icon('trash') }} Удалить</button>
+                                </form>
+                            </div>
+                        </details>
+                    </td>
+                </tr>
+            {% endif %}
+        {% endfor %}
+        </tbody>
+        {% endfor %}
+    </table>
+</div>
+
+<div class="list-footer">
+    <div class="list-meta">Показано {{ (page - 1) * page_size + 1 }}–{{ (page - 1) * page_size + items | length }} из {{ total }}</div>
+    {{ m.pagination(pagination) }}
+</div>
+
+{# ---------- Bulk-панель ---------- #}
+<div class="bulkbar" id="bulkbar" hidden>
+    <span class="bulk-count">Выбрано: <b id="bulk-count">0</b></span>
+    <form method="post" action="/action/posts/bulk-assign" class="bulk-form">
+        {{ m.back_field(back_url) }}
+        <span class="bulk-targets" data-bulk-targets></span>
+        <select name="queue_id" required>
+            {{ m.queue_options(queues, allow_inbox=true) }}
+        </select>
+        <button type="submit" class="btn btn-primary btn-sm">{{ icon('layers') }} В очередь</button>
+    </form>
+    <form method="post" action="/action/posts/bulk-send" class="bulk-form">
+        {{ m.back_field(back_url) }}
+        <span class="bulk-targets" data-bulk-targets></span>
+        <button type="submit" class="btn btn-secondary btn-sm">{{ icon('send') }} Отправить сейчас</button>
+    </form>
+    <form method="post" action="/action/posts/bulk-retry" class="bulk-form">
+        {{ m.back_field(back_url) }}
+        <span class="bulk-targets" data-bulk-targets></span>
+        <button type="submit" class="btn btn-secondary btn-sm">{{ icon('download') }} Перекачать</button>
+    </form>
+    <form method="post" action="/action/posts/bulk-delete" class="bulk-form" data-confirm="Удалить выбранные посты? Действие необратимо.">
+        {{ m.back_field(back_url) }}
+        <span class="bulk-targets" data-bulk-targets></span>
+        <button type="submit" class="btn btn-danger btn-sm">{{ icon('trash') }} Удалить</button>
+    </form>
+    <button type="button" class="icon-btn" id="bulk-clear" title="Снять выделение">{{ icon('x') }}</button>
+</div>
+{% endif %}
+
+{# ---------- Диалоги ---------- #}
+<dialog class="dlg" id="dlg-assign" data-bulk-dialog>
+    <form method="post" action="/action/posts/bulk-assign">
+        {{ m.back_field(back_url) }}
+        <h3 class="dlg-title">{{ icon('layers') }} Назначить в очередь</h3>
+        <p class="dlg-sub" id="assign-sub">Выбранные посты будут добавлены в очередь и начнут отправляться по её интервалу.</p>
+        <span id="assign-targets"></span>
+        <label class="field">
+            <span>Очередь</span>
+            <select name="queue_id" required autofocus>
+                {{ m.queue_options(queues, allow_inbox=true) }}
+            </select>
+        </label>
+        <div class="dlg-actions">
+            <button type="button" class="btn btn-secondary" data-close>Отмена</button>
+            <button type="submit" class="btn btn-primary">Назначить</button>
+        </div>
+    </form>
+</dialog>
+
+<dialog class="dlg" id="dlg-status">
+    <form method="post" action="/action/posts/0/status" id="status-form">
+        {{ m.back_field(back_url) }}
+        <h3 class="dlg-title">{{ icon('refresh') }} Изменить статус поста <span id="status-post-id">#</span></h3>
+        <p class="dlg-sub">Статус влияет на то, будет ли пост отправлен планировщиком.</p>
+        <label class="field">
+            <span>Новый статус</span>
+            <select name="status" required>
+                <option value="new">Новый — ждёт скачивания</option>
+                <option value="downloading">Скачивается</option>
+                <option value="pending">В очереди — готов к отправке</option>
+                <option value="sent">Отправлен</option>
+                <option value="failed">Ошибка</option>
+                <option value="duplicate">Дубликат</option>
+                <option value="possible_duplicate">Возможный дубликат</option>
+            </select>
+        </label>
+        <div class="dlg-actions">
+            <button type="button" class="btn btn-secondary" data-close>Отмена</button>
+            <button type="submit" class="btn btn-primary">Применить</button>
+        </div>
+    </form>
+</dialog>

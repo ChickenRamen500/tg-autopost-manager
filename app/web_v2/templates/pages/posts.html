@@ -1,0 +1,17 @@
+{% extends 'base.html' %}
+{% import 'partials/macros.html' as m with context %}
+
+{% block content %}
+<div class="page-head">
+    <div class="page-head-text">
+        <h2>Посты</h2>
+        <p class="page-sub">Единая библиотека контента: входящие, очереди, отправленное и дубликаты</p>
+    </div>
+    <div class="page-head-actions">
+        <a class="btn btn-secondary btn-sm" href="/files">{{ icon('folder') }} Загрузить файлы</a>
+        <a class="btn btn-secondary btn-sm" href="/gelbooru">{{ icon('cloud') }} Gelbooru</a>
+    </div>
+</div>
+
+{% include 'partials/posts_table.html' %}
+{% endblock %}

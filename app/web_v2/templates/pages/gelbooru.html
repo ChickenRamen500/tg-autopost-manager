@@ -1,0 +1,243 @@
+{% extends 'base.html' %}
+{% import 'partials/macros.html' as m with context %}
+
+{% block content %}
+<div class="page-head">
+    <div class="page-head-text">
+        <h2>Gelbooru</h2>
+        <p class="page-sub">Подписки на теги, новые посты и глобальный blacklist</p>
+    </div>
+    <div class="page-head-actions">
+        <div class="tabs">
+            <a class="tab {% if tab == 'new' %}active{% endif %}" href="/gelbooru?tab=new">Новые <span class="tab-count">{{ new_total }}</span></a>
+            <a class="tab {% if tab == 'subs' %}active{% endif %}" href="/gelbooru?tab=subs">Подписки</a>
+            <a class="tab {% if tab == 'blacklist' %}active{% endif %}" href="/gelbooru?tab=blacklist">Blacklist</a>
+        </div>
+    </div>
+</div>
+
+{% if tab == 'new' %}
+<div class="toolbar">
+    <form method="get" action="/gelbooru" class="toolbar-form">
+        <input type="hidden" name="tab" value="new">
+        {% if sub_id %}<input type="hidden" name="sub_id" value="{{ sub_id }}">{% endif %}
+        <label class="inline-label">Показывать по
+            <select name="per_page" data-autosubmit>
+                {% for pp in per_page_choices %}
+                <option value="{{ pp }}" {% if pp == per_page %}selected{% endif %}>{{ pp }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        <label class="inline-label">Подписка
+            <select name="sub_id" data-autosubmit>
+                <option value="">все</option>
+                {% for s in active_subs %}
+                <option value="{{ s.id }}" {% if sub_id == s.id %}selected{% endif %}>{{ s.tags | join(' ') }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        <button type="submit" class="btn btn-secondary btn-sm">Применить</button>
+    </form>
+    {% if active_subs %}
+    <form method="post" action="/action/gelbooru/subs/0/more" class="toolbar-right">
+        <input type="hidden" name="back" value="/gelbooru?tab={{ tab }}{% if sub_id %}&sub_id={{ sub_id }}{% endif %}&per_page={{ per_page }}">
+        <input type="hidden" name="pages" value="1">
+        <input type="hidden" name="back_to" value="new">
+        <input type="hidden" name="per_page" value="{{ per_page }}">
+        <button type="submit" class="btn btn-secondary btn-sm" title="Догрузить более старые посты по подпискам (backfill)">
+            {{ icon('download') }} Загрузить ещё
+        </button>
+    </form>
+    {% endif %}
+</div>
+
+{% if seen %}
+<div class="cards-grid gb-grid">
+    {% for s in seen %}
+    <div class="gb-card" data-gbcard>
+        <label class="gb-check" title="Отметить для массовых действий">
+            <input type="checkbox" form="gb-batch-form" class="js-gb" value="{{ s.id }}">
+        </label>
+        <div class="gb-media">
+            <img loading="lazy" src="/px/gelbooru/preview?seen_id={{ s.id }}" alt="Превью {{ s.post_id }}"
+                 onerror="this.closest('.gb-media').classList.add('noimg')">
+            <span class="gb-rating r-{{ s.rating }}">{{ s.rating }}</span>
+        </div>
+        <div class="gb-info">
+            <a class="gb-post-link" href="{{ s.source_url }}" target="_blank" rel="noopener">post #{{ s.post_id }}</a>
+            <span class="gb-tags" title="{{ s.tags }}"> {{ s.tags | truncate(90) }}</span>
+        </div>
+        <div class="gb-actions">
+            <form method="post" action="/action/gelbooru/seen/{{ s.id }}/send" class="gb-send">
+                <input type="hidden" name="back" value="/gelbooru?tab=new&per_page={{ per_page }}{% if sub_id %}&sub_id={{ sub_id }}{% endif %}">
+                <input type="hidden" name="per_page" value="{{ per_page }}">
+                {% if sub_id %}<input type="hidden" name="back_sub_id" value="{{ sub_id }}">{% endif %}
+                <select name="queue_id">
+                    <option value="0">Входящие</option>
+                    {% for q in queues %}<option value="{{ q.id }}">{{ q.name }}</option>{% endfor %}
+                </select>
+                <button type="submit" class="btn btn-primary btn-sm">В очередь</button>
+            </form>
+            <form method="post" action="/action/gelbooru/seen/{{ s.id }}/skip" class="inline">
+                <input type="hidden" name="back" value="/gelbooru?tab=new&per_page={{ per_page }}{% if sub_id %}&sub_id={{ sub_id }}{% endif %}">
+                <button type="submit" class="btn btn-secondary btn-sm">Пропустить</button>
+            </form>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+<form method="post" action="/action/gelbooru/seen/batch-send" id="gb-batch-form">
+    <input type="hidden" name="back" value="/gelbooru?tab=new&per_page={{ per_page }}{% if sub_id %}&sub_id={{ sub_id }}{% endif %}">
+    <input type="hidden" name="per_page" value="{{ per_page }}">
+    {% if sub_id %}<input type="hidden" name="back_sub_id" value="{{ sub_id }}">{% endif %}
+    <div class="bulkbar" id="gb-bulkbar" hidden>
+        <span class="bulk-count">Выбрано: <b id="gb-bulk-count">0</b></span>
+        <select name="queue_id">
+            <option value="0">Входящие</option>
+            {% for q in queues %}<option value="{{ q.id }}">{{ q.name }}</option>{% endfor %}
+        </select>
+        <label class="switch small" title="Посты уйдут одним сообщением-альбомом (если у очереди включены «Групп. альбомы»)">
+            <input type="checkbox" name="album" value="on"><span>альбомом (до 10)</span></label>
+        <button type="submit" class="btn btn-primary btn-sm">{{ icon('send') }} Отправить в очередь</button>
+        <button type="submit" class="btn btn-secondary btn-sm" formaction="/action/gelbooru/seen/batch-skip">
+            {{ icon('x') }} Пропустить выбранные
+        </button>
+    </div>
+</form>
+<div class="list-footer">
+    <div class="list-meta">{{ seen_total }} новых постов</div>
+    {{ m.pagination(pagination) }}
+</div>
+{% else %}
+{{ m.empty_state('cloud', 'Новых постов нет',
+    'Воркер периодически проверяет подписки. Проверить прямо сейчас можно на вкладке «Подписки».',
+    'Открыть подписки', '/gelbooru?tab=subs') }}
+{% endif %}
+
+{% elif tab == 'subs' %}
+<div class="toolbar">
+    <button type="button" class="btn btn-primary btn-sm" data-dialog-open="dlg-sub-create">{{ icon('plus') }} Новая подписка</button>
+</div>
+{% if subs %}
+<div class="table-wrap">
+    <table class="table">
+        <thead><tr><th>Теги</th><th class="hide-sm">Проверка</th><th class="num">Новых</th><th class="hide-sm">Всего найдено</th><th class="hide-sm">Очередь по умолчанию</th><th>Статус</th><th></th></tr></thead>
+        <tbody>
+        {% for s in subs %}
+        <tr {% if not s.is_active %}class="row-muted"{% endif %}>
+            <td><b class="mono">{{ s.tags | join(' ') }}</b>
+                <div class="muted small">последняя проверка: {{ fmt_dt(s.last_checked_at) }}</div></td>
+            <td class="hide-sm">каждые {{ s.check_interval_hours }} ч</td>
+            <td class="num"><b>{{ s.new_count }}</b></td>
+            <td class="num muted hide-sm">{{ s.seen_count }}</td>
+            <td class="hide-sm">{% if s.queue_name %}<span class="q-badge">{{ s.queue_name }}</span>{% else %}<span class="muted">спрашивать</span>{% endif %}</td>
+            <td>{% if s.is_active %}<span class="badge st-sent">активна</span>{% else %}<span class="badge st-paused">выключена</span>{% endif %}</td>
+            <td class="col-actions">
+                <details class="menu">
+                    <summary class="icon-btn">{{ icon('more') }}</summary>
+                    <div class="menu-panel">
+                        <button type="button" class="menu-item" data-dialog-open="dlg-sub-edit-{{ s.id }}">{{ icon('pencil') }} Изменить</button>
+                        <form method="post" action="/action/gelbooru/subs/{{ s.id }}/check">
+                            {{ m.back_field('/gelbooru?tab=subs') }}
+                            <button type="submit" class="menu-item">{{ icon('refresh') }} Проверить сейчас</button>
+                        </form>
+                        <form method="post" action="/action/gelbooru/subs/{{ s.id }}/more">
+                            <input type="hidden" name="back" value="/gelbooru?tab=subs">
+                            <input type="hidden" name="pages" value="1">
+                            <input type="hidden" name="back_to" value="subs">
+                            <button type="submit" class="menu-item">{{ icon('download') }} Догрузить старые</button>
+                        </form>
+                        <form method="post" action="/action/gelbooru/subs/{{ s.id }}/toggle">
+                            {{ m.back_field('/gelbooru?tab=subs') }}
+                            <button type="submit" class="menu-item">{{ icon('pause') if s.is_active else icon('play') }} {% if s.is_active %}Выключить{% else %}Включить{% endif %}</button>
+                        </form>
+                        <div class="menu-sep"></div>
+                        <form method="post" action="/action/gelbooru/subs/{{ s.id }}/delete"
+                              data-confirm="Удалить подписку «{{ s.tags | join(' ') }}»? Найденные посты будут удалены вместе с ней.">
+                            {{ m.back_field('/gelbooru?tab=subs') }}
+                            <button type="submit" class="menu-item danger">{{ icon('trash') }} Удалить</button>
+                        </form>
+                    </div>
+                </details>
+            </td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% else %}
+{{ m.empty_state('cloud', 'Подписок нет', 'Подписка на теги Gelbooru автоматически находит новые посты и показывает их на вкладке «Новые».') }}
+{% endif %}
+
+{% for s in subs %}
+<dialog class="dlg" id="dlg-sub-edit-{{ s.id }}">
+    <form method="post" action="/action/gelbooru/subs/{{ s.id }}/edit">
+        {{ m.back_field('/gelbooru?tab=subs') }}
+        <h3 class="dlg-title">{{ icon('pencil') }} Подписка «{{ s.tags | join(' ') }}»</h3>
+        <label class="field"><span>Проверять каждые, часов</span>
+            <input type="number" name="check_interval_hours" min="1" max="168" value="{{ s.check_interval_hours }}"></label>
+        <label class="field"><span>Уведомлять не чаще, минут</span>
+            <input type="number" name="notify_interval_minutes" min="0" max="1440" value="{{ s.notify_interval_minutes }}"></label>
+        <label class="field"><span>Очередь по умолчанию</span>
+            <select name="default_queue_id">
+                <option value="0" {% if not s.default_queue_id %}selected{% endif %}>Спрашивать каждый раз</option>
+                {% for q in queues %}<option value="{{ q.id }}" {% if s.default_queue_id == q.id %}selected{% endif %}>{{ q.name }}</option>{% endfor %}
+            </select></label>
+        <div class="dlg-actions">
+            <button type="button" class="btn btn-secondary" data-close>Отмена</button>
+            <button type="submit" class="btn btn-primary">Сохранить</button>
+        </div>
+    </form>
+</dialog>
+{% endfor %}
+
+{% else %}{# blacklist #}
+<div class="grid-2col">
+    <div class="card">
+        <div class="card-head"><h3>{{ icon('alert') }} Глобальный blacklist</h3></div>
+        {% if blacklist %}
+        <div class="bl-tags">
+            {% for b in blacklist %}
+            <span class="bl-tag"><span class="mono">{{ b.tag }}</span>
+                <form method="post" action="/action/gelbooru/blacklist/remove" class="inline">
+                    {{ m.back_field('/gelbooru?tab=blacklist') }}
+                    <input type="hidden" name="tag" value="{{ b.tag }}">
+                    <button type="submit" class="icon-btn danger" title="Убрать тег">{{ icon('x') }}</button>
+                </form>
+            </span>
+            {% endfor %}
+        </div>
+        {% else %}
+        {{ m.empty_state('check', 'Blacklist пуст', 'Теги из blacklist исключаются из ВСЕХ подписок автоматически.') }}
+        {% endif %}
+    </div>
+    <div class="card">
+        <div class="card-head"><h3>{{ icon('plus') }} Добавить тег</h3></div>
+        <form method="post" action="/action/gelbooru/blacklist/add" class="stack-form">
+            {{ m.back_field('/gelbooru?tab=blacklist') }}
+            <label class="field"><span>Тег <em>— без минуса, например rating_explicit</em></span>
+                <input type="text" name="tag" required placeholder="rating_explicit"></label>
+            <div class="dlg-actions left"><button type="submit" class="btn btn-primary">Добавить</button></div>
+        </form>
+        <p class="muted small">Blacklist-тег добавляется к каждому запросу как «-тег» — нежелательный контент не попадает даже в новые посты подписок.</p>
+    </div>
+</div>
+{% endif %}
+
+<dialog class="dlg" id="dlg-sub-create">
+    <form method="post" action="/action/gelbooru/subs/create">
+        {{ m.back_field('/gelbooru?tab=subs') }}
+        <h3 class="dlg-title">{{ icon('plus') }} Новая подписка Gelbooru</h3>
+        <label class="field"><span>Теги <em>— через пробел, поддерживаются рейтинги и -исключения</em></span>
+            <input type="text" name="tags" required placeholder="1girl landscape -comic"></label>
+        <label class="field"><span>Проверять каждые, часов</span>
+            <input type="number" name="check_interval_hours" min="1" max="168" value="6"></label>
+        <label class="field"><span>Уведомлять не чаще, минут</span>
+            <input type="number" name="notify_interval_minutes" min="0" max="1440" value="60"></label>
+        <div class="dlg-actions">
+            <button type="button" class="btn btn-secondary" data-close>Отмена</button>
+            <button type="submit" class="btn btn-primary">Создать</button>
+        </div>
+    </form>
+</dialog>
+{% endblock %}
