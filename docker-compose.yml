@@ -160,30 +160,5 @@ services:
           memory: 128M
 
 
-  # Веб-интерфейс v3 (порт 8003) — новый дизайн
-  web-v3:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile.v3
-    image: tg-autopost-manager/web-v3:latest
-    container_name: web-v3
-    restart: always
-    depends_on:
-      - bot
-    env_file:
-      - .env
-    environment:
-      - V1_BASE_URL=http://bot:8000
-    volumes:
-      - ./data:/app/data:ro
-      - ./web_v3:/app/web_v3
-    ports:
-      - "8003:8000"
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-
 volumes:
   bot-api-data:
