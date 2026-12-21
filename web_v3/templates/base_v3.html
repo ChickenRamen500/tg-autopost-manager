@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}TG Media Queue v3{% endblock %}</title>
+    <link rel="stylesheet" href="/static/css/v3.css">
+</head>
+<body>
+    <div class="layout">
+        <!-- Сайдбар -->
+        <aside class="sidebar">
+            <div class="sidebar-header">
+                <h2>Media Queue</h2>
+                <span class="version">v3</span>
+            </div>
+            <nav class="sidebar-nav">
+                <a href="/" class="nav-item {% if current_path == '/' %}active{% endif %}">
+                    <span class="icon">📊</span>
+                    <span class="label">Обзор</span>
+                </a>
+                <a href="/queues" class="nav-item {% if current_path.startswith('/queues') %}active{% endif %}">
+                    <span class="icon">📋</span>
+                    <span class="label">Очереди</span>
+                </a>
+                <a href="/posts" class="nav-item {% if current_path.startswith('/posts') %}active{% endif %}">
+                    <span class="icon">📝</span>
+                    <span class="label">Посты</span>
+                </a>
+                <a href="/processing" class="nav-item {% if current_path == '/processing' %}active{% endif %}">
+                    <span class="icon">🎬</span>
+                    <span class="label">Обработка</span>
+                </a>
+                <a href="/gelbooru" class="nav-item {% if current_path == '/gelbooru' %}active{% endif %}">
+                    <span class="icon">🖼️</span>
+                    <span class="label">Gelbooru</span>
+                </a>
+                <a href="/files" class="nav-item {% if current_path == '/files' %}active{% endif %}">
+                    <span class="icon">📁</span>
+                    <span class="label">Файлы</span>
+                </a>
+                <a href="/settings" class="nav-item {% if current_path == '/settings' %}active{% endif %}">
+                    <span class="icon">⚙️</span>
+                    <span class="label">Настройки</span>
+                </a>
+            </nav>
+            <div class="sidebar-footer">
+                <a href="http://192.168.0.103:8000/" target="_blank" class="old-ui-link">
+                    Старый интерфейс
+                </a>
+            </div>
+        </aside>
+
+        <!-- Основной контент -->
+        <main class="content">
+            {% if flash.msg %}
+            <div class="toast toast-{{ flash.level }}" id="toast">
+                {{ flash.msg }}
+                <button class="toast-close" onclick="this.parentElement.remove()">×</button>
+            </div>
+            {% endif %}
+
+            {% block content %}{% endblock %}
+        </main>
+    </div>
+
+    <script src="/static/js/v3.js"></script>
+</body>
+</html>

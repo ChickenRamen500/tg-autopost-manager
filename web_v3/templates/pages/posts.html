@@ -1,0 +1,70 @@
+{% extends "base_v3.html" %}
+
+{% block title %}Посты — TG Media Queue v3{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <h1>Посты</h1>
+</div>
+
+<div class="tabs">
+    <a href="/posts?scope=all" class="tab {% if scope == 'all' %}active{% endif %}">Все</a>
+    <a href="/posts?scope=inbox" class="tab {% if scope == 'inbox' %}active{% endif %}">Входящие</a>
+    <a href="/posts?scope=sent" class="tab {% if scope == 'sent' %}active{% endif %}">Архив</a>
+    <a href="/posts?scope=errors" class="tab {% if scope == 'errors' %}active{% endif %}">Ошибки</a>
+    <a href="/posts?scope=duplicates" class="tab {% if scope == 'duplicates' %}active{% endif %}">Дубликаты</a>
+</div>
+
+<div class="card">
+    <div class="card-header">
+        <h2 class="card-title">Посты ({{ total }})</h2>
+    </div>
+    <div class="table-wrapper">
+        <table>
+            <thead>
+                <tr>
+                    <th>ID</th>
+                    <th>Тип</th>
+                    <th>Источник</th>
+                    <th>Очередь</th>
+                    <th>Статус</th>
+                    <th>Действия</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for section in sections %}
+                {% if section.label %}
+                <tr class="section-row">
+                    <td colspan="6"><strong>{{ section.label }}</strong></td>
+                </tr>
+                {% endif %}
+                {% for p in section.items %}
+                <tr id="post-{{ p.id }}">
+                    <td>#{{ p.id }}</td>
+                    <td>{{ p.file_type }}</td>
+                    <td>{{ p.source_label }}</td>
+                    <td>{{ p.queue_obj.name if p.queue_obj else '—' }}</td>
+                    <td>
+                        {% if p.status == 'sent' %}
+                        <span class="badge badge-success">Отправлен</span>
+                        {% elif p.status == 'failed' %}
+                        <span class="badge badge-danger">Ошибка</span>
+                        {% elif p.status == 'duplicate' %}
+                        <span class="badge badge-warning">Дубликат</span>
+                        {% else %}
+                        <span class="badge badge-info">{{ p.status }}</span>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% if p.preview %}
+                        <a href="{{ p.preview.url }}" target="_blank" class="btn btn-sm">Просмотр</a>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
